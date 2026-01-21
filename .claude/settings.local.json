@@ -1,0 +1,26 @@
+{
+  "permissions": {
+    "allow": [
+      "WebSearch",
+      "WebFetch(domain:github.com)",
+      "WebFetch(domain:crates.io)",
+      "WebFetch(domain:raw.githubusercontent.com)",
+      "Bash(~/.cargo/bin/cargo build:*)",
+      "Bash(cargo build:*)",
+      "Bash(RUST_LOG=starship=debug timeout 6 ./target/debug/starship-compositor:*)",
+      "Bash(RUST_LOG=starship_shell=debug,slint=debug,winit=debug timeout 6 ./target/debug/starship-compositor:*)",
+      "Bash(RUST_LOG=starship=debug timeout 8 ./target/debug/starship-compositor:*)",
+      "Bash(grep:*)",
+      "Bash(ls:*)",
+      "Bash(RUST_LOG=smithay::backend::renderer=debug,starship=debug timeout 6 ./target/debug/starship-compositor:*)",
+      "Bash(source:*)",
+      "Bash(timeout 10 cargo run:*)",
+      "Bash(RUST_LOG=starship=trace timeout 8 cargo run:*)",
+      "Bash(RUST_LOG=starship=debug timeout 8 cargo run:*)",
+      "Bash(cargo doc:*)",
+      "mcp__acp__Bash",
+      "mcp__acp__Write",
+      "mcp__acp__Edit"
+    ]
+  }
+}

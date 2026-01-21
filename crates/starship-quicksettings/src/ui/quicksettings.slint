@@ -1,0 +1,53 @@
+import { VerticalBox } from "std-widgets.slint";
+
+export component QuickSettings inherits Window {
+    in property <color> bg-color: #1e1e1e;
+    in property <color> text-color: #ffffff;
+    property <bool> loaded: false;
+
+    title: "QuickSettings";
+    no-frame: true;
+    background: transparent;
+
+    // Trigger fade-in after brief delay
+    Timer {
+        interval: 100ms;
+        running: true;
+        triggered => {
+            loaded = true;
+            self.running = false;
+        }
+    }
+
+    Rectangle {
+        width: 100%;
+        height: 100%;
+        background: bg-color;
+        border-radius: 16px;
+        opacity: loaded ? 1.0 : 0.0;
+        animate opacity {
+            duration: 300ms;
+            easing: ease-out;
+        }
+
+        VerticalBox {
+            alignment: center;
+            padding: 20px;
+
+            Text {
+                text: "QuickSettings Panel";
+                color: text-color;
+                font-size: 18px;
+                horizontal-alignment: center;
+            }
+
+            Text {
+                text: "Theme loaded from System1 D-Bus service";
+                color: text-color;
+                font-size: 12px;
+                horizontal-alignment: center;
+                opacity: 0.7;
+            }
+        }
+    }
+}

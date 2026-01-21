@@ -1,0 +1,312 @@
+import { VerticalBox, HorizontalBox } from "std-widgets.slint";
+
+// Color palette
+global Theme {
+    out property <color> background: #1a1a2e;
+    out property <color> surface: #16213e;
+    out property <color> primary: #0f3460;
+    out property <color> accent: #e94560;
+    out property <color> text-primary: #ffffff;
+    out property <color> text-secondary: #a0a0a0;
+    out property <color> gauge-bg: #0a0a15;
+    out property <color> speed-color: #4ade80;
+    out property <color> rpm-color: #f97316;
+    out property <color> fuel-color: #3b82f6;
+}
+
+// Circular gauge component
+component CircularGauge inherits Rectangle {
+    in property <string> label;
+    in property <float> value;
+    in property <float> max-value: 100;
+    in property <string> unit;
+    in property <color> gauge-color: Theme.accent;
+
+    width: 180px;
+    height: 180px;
+    border-radius: 6px;
+
+    Rectangle {
+        width: 100%;
+        height: 100%;
+        border-radius: self.width / 2;
+        background: Theme.gauge-bg;
+
+        // Gauge arc background
+        Rectangle {
+            x: 10px;
+            y: 10px;
+            width: parent.width - 20px;
+            height: parent.height - 20px;
+            border-radius: self.width / 2;
+            background: transparent;
+        }
+
+        // Value display
+        VerticalBox {
+            alignment: center;
+
+            Text {
+                text: round(value);
+                font-size: 42px;
+                font-weight: 700;
+                color: gauge-color;
+                horizontal-alignment: center;
+            }
+
+            Text {
+                text: unit;
+                font-size: 14px;
+                color: Theme.text-secondary;
+                horizontal-alignment: center;
+            }
+
+            Text {
+                text: label;
+                font-size: 12px;
+                color: Theme.text-secondary;
+                horizontal-alignment: center;
+            }
+        }
+    }
+}
+
+// Horizontal bar gauge for fuel
+component BarGauge inherits Rectangle {
+    in property <string> label;
+    in property <float> value;
+    in property <float> max-value: 100;
+    in property <color> gauge-color: Theme.fuel-color;
+
+    height: 60px;
+    border-radius: 6px;
+
+    VerticalBox {
+        spacing: 4px;
+
+        HorizontalBox {
+            Text {
+                text: label;
+                font-size: 12px;
+                color: Theme.text-secondary;
+            }
+            Rectangle { }
+            Text {
+                text: round(value) + "%";
+                font-size: 14px;
+                font-weight: 600;
+                color: gauge-color;
+            }
+        }
+
+        Rectangle {
+            height: 24px;
+            border-radius: 4px;
+            background: Theme.gauge-bg;
+
+            Rectangle {
+                x: 2px;
+                y: 2px;
+                width: max(0px, (parent.width - 4px) * (value / max-value));
+                height: parent.height - 4px;
+                border-radius: 3px;
+                background: gauge-color;
+            }
+        }
+    }
+}
+
+// Status indicator component
+component StatusIndicator inherits Rectangle {
+    in property <string> icon-text;
+    in property <string> value-text;
+    in property <color> indicator-color: Theme.text-primary;
+
+    width: 80px;
+    height: 40px;
+    border-radius: 6px;
+
+    HorizontalBox {
+        spacing: 4px;
+        alignment: center;
+
+        Text {
+            text: icon-text;
+            font-size: 16px;
+            color: indicator-color;
+            vertical-alignment: center;
+        }
+
+        Text {
+            text: value-text;
+            font-size: 14px;
+            color: Theme.text-primary;
+            vertical-alignment: center;
+        }
+    }
+}
+
+// Main window
+export component MainWindow inherits Window {
+    // Input properties from Rust
+    in property <float> speed: 0;
+    in property <float> rpm: 0;
+    in property <float> fuel-level: 75;
+    in property <float> coolant-temp: 90;
+    in property <float> battery-voltage: 12.6;
+    in property <string> current-time: "12:00";
+
+    in property <color> custom-background: Theme.background;
+    in property <bool> use-custom-bg: false;
+
+    title: "Starship Dashboard";
+    no-frame: true;
+    background: transparent;
+    width: 100%;
+
+    // Allow flexible sizing for different zones
+    min-width: 100px;
+    min-height: 40px;
+
+    // Main content container - fills entire window
+    Rectangle {
+        width: 100%;
+        height: 100%;
+        background: use-custom-bg ? custom-background : Theme.background;
+        border-radius: 12px;
+        clip: true;
+
+        VerticalBox {
+            padding: 0px;
+            spacing: 0px;
+
+                // Status bar
+                Rectangle {
+                    height: 48px;
+                    background: Theme.surface;
+
+                    HorizontalBox {
+                        padding-left: 16px;
+                        padding-right: 16px;
+                        alignment: space-between;
+
+                        // Left: Title
+                        Text {
+                            text: "STARSHIP";
+                            font-size: 18px;
+                            font-weight: 700;
+                            color: Theme.accent;
+                            vertical-alignment: center;
+                            letter-spacing: 2px;
+                        }
+
+                        // Center: Status indicators
+                        HorizontalBox {
+                            spacing: 24px;
+                            alignment: center;
+
+                            StatusIndicator {
+                                icon-text: "TEMP";
+                                value-text: round(coolant-temp) + "C";
+                                indicator-color: coolant-temp > 100 ? Theme.accent : Theme.text-secondary;
+                            }
+
+                            StatusIndicator {
+                                icon-text: "BATT";
+                                value-text: round(battery-voltage * 10) / 10 + "V";
+                                indicator-color: battery-voltage < 12.0 ? Theme.accent : Theme.text-secondary;
+                            }
+                        }
+
+                        // Right: Time
+                        Text {
+                            text: current-time;
+                            font-size: 20px;
+                            font-weight: 600;
+                            color: Theme.text-primary;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+
+                // Main content area
+                Rectangle {
+                    background: Theme.background;
+
+                    HorizontalBox {
+                        padding: 16px;
+                        spacing: 16px;
+                        alignment: center;
+
+                        // Speed gauge
+                        CircularGauge {
+                            label: "SPEED";
+                            value: speed;
+                            max-value: 200;
+                            unit: "km/h";
+                            gauge-color: Theme.speed-color;
+                        }
+
+                        // Center column with fuel
+                        VerticalBox {
+                            spacing: 24px;
+                            alignment: center;
+                            width: 200px;
+
+                            // Large centered display
+                            Rectangle {
+                                height: 120px;
+                                border-radius: 8px;
+                                background: Theme.surface;
+
+                                VerticalBox {
+                                    alignment: center;
+
+                                    Text {
+                                        text: round(speed);
+                                        font-size: 64px;
+                                        font-weight: 700;
+                                        color: Theme.speed-color;
+                                        horizontal-alignment: center;
+                                    }
+
+                                    Text {
+                                        text: "KM/H";
+                                        font-size: 14px;
+                                        color: Theme.text-secondary;
+                                        horizontal-alignment: center;
+                                    }
+                                }
+                            }
+
+                            // Fuel bar
+                            Rectangle {
+                                height: 80px;
+                                border-radius: 8px;
+                                background: Theme.surface;
+
+                                VerticalBox {
+                                    padding: 12px;
+
+                                    BarGauge {
+                                        label: "FUEL";
+                                        value: fuel-level;
+                                        gauge-color: fuel-level < 20 ? Theme.accent : Theme.fuel-color;
+                                    }
+                                }
+                            }
+                        }
+
+                    // RPM gauge
+                    CircularGauge {
+                        label: "RPM";
+                        value: rpm / 100;
+                        max-value: 80;
+                        unit: "x100";
+                        gauge-color: rpm > 6000 ? Theme.accent : Theme.rpm-color;
+                    }
+                }
+            }
+        }
+    }
+}

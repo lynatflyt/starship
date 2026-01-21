@@ -1,0 +1,63 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/starship-common",
+    "crates/starship-protocol",
+    "crates/starship-compositor",
+    "crates/starship-shell",
+    "crates/starship-vehicled",
+    "crates/starship-statusbar",
+    "crates/starship-apptemplate",
+    "crates/starship-quicksettings",
+    "crates/starship-systemd",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+# Error handling and utilities
+thiserror = "2.0"
+anyhow = "1.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Serialization and configuration
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "0.8"
+
+# Async runtime
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync"] }
+
+# D-Bus IPC
+zbus = { version = "5", features = ["tokio"] }
+
+# Smithay compositor ecosystem
+smithay = { version = "0.7", default-features = false }
+calloop = { version = "0.14", features = ["executor"] }
+wayland-server = "0.31"
+
+# Graphics/windowing (for nested mode) - note: smithay manages winit internally
+winit = { version = "0.30", default-features = false, features = ["wayland", "x11"] }
+
+# Slint UI framework with femtovg renderer, accessibility disabled to avoid zbus/Tokio conflicts
+slint = { version = "1.9", default-features = false, features = ["std", "backend-winit", "renderer-femtovg", "compat-1-2"] }
+
+# Random number generation (for mock data)
+rand = "0.8"
+
+# Internal crates
+starship-common = { path = "crates/starship-common" }
+starship-protocol = { path = "crates/starship-protocol" }
+
+[profile.dev]
+opt-level = 1
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
