@@ -8,7 +8,8 @@ A modular, multi-process In-Vehicle Infotainment (IVI) system built in Rust for 
 - **Nested Development**: Runs as a window inside your existing desktop for easy development
 - **Wayland Native**: Custom Smithay-based compositor with zone-based window management
 - **Declarative UI**: Slint framework for reactive, touch-friendly interfaces
-- **D-Bus IPC**: Standard Linux IPC for communication between components
+- **Centralized State**: `starship-systemd` manages global state (permissions, active media, focus)
+- **SDK**: `starship-sdk` simplifies applet development without raw D-Bus handling
 
 ## Screenshots
 
@@ -27,21 +28,23 @@ The shell displays a dashboard with:
 - [x] Smithay 0.7 compositor with winit backend
 - [x] Wayland socket creation and client handling
 - [x] Basic window management (xdg-shell)
-- [x] Input event routing (mouse/keyboard)
 - [x] Zone layout system (status bar + main area)
 - [x] Slint-based shell UI with gauges
 - [x] Mock vehicle data daemon with D-Bus
-- [x] Animated vehicle telemetry simulation
+- [x] **New:** System Daemon (`starship-systemd`) for global state
+- [x] **New:** Applet SDK (`starship-sdk`)
+- [x] **New:** Media API & Playback Control
 
 ### Planned
-- [ ] D-Bus integration between shell and daemon
-- [ ] Music player app
+- [ ] Music player app (Spotify/Local)
 - [ ] Vehicle diagnostics view
 - [ ] DRM backend for direct hardware rendering
 - [ ] Touch gesture support
 - [ ] 3D truck visualization (WGPU)
 
 ## Architecture
+
+The system follows a "Kiosk" model where the System Daemon is the source of truth.
 
 ```
 ┌─────────────────────────────────────────────────────────┐
@@ -51,24 +54,24 @@ The shell displays a dashboard with:
 │  ├─────────────────────────────────────────────────────┤│
 │  │                                                     ││
 │  │                  Main Zone                          ││
-│  │              (1280x752 pixels)                      ││
+│  │              (Active Applet)                        ││
 │  │                                                     ││
 │  └─────────────────────────────────────────────────────┘│
 └─────────────────────────────────────────────────────────┘
          │                    │                    │
     ┌────┴────┐          ┌────┴────┐          ┌────┴────┐
-    │  Shell  │          │  Music  │          │ Vehicle │
-    │  (Slint)│          │  (Slint)│          │ (Slint) │
-    └─────────┘          └─────────┘          └─────────┘
-         │                    │                    │
+    │  Shell  │          │  Media  │          │ Vehicle │
+    │ Applet  │          │ Applet  │          │ Applet  │
+    └────┬────┘          └────┬────┘          └────┬────┘
+         │ Uses SDK           │ Uses SDK           │ Uses SDK
          └────────────────────┼────────────────────┘
-                              │ D-Bus
-    ┌─────────────────────────┼─────────────────────────┐
-    │                         │                         │
-┌───┴───┐              ┌──────┴──────┐            ┌─────┴─────┐
-│audiod │              │  vehicled   │            │  systemd  │
-│       │              │ (mock/OBD)  │            │           │
-└───────┘              └─────────────┘            └───────────┘
+                              │ D-Bus (Session Bus)
+    ┌─────────────────────────▼─────────────────────────┐
+    │                                                   │
+    │                 starship-systemd                  │
+    │          (State, Config, Media Registry)          │
+    │                                                   │
+    └───────────────────────────────────────────────────┘
 ```
 
 ## Project Structure
@@ -76,110 +79,88 @@ The shell displays a dashboard with:
 ```
 starship/
 ├── Cargo.toml                      # Workspace configuration
-├── rust-toolchain.toml             # Rust version pinning
-├── README.md
-│
+├── scripts/
+│   └── start-starship.sh           # Launch helper script
 └── crates/
-    ├── starship-common/            # Shared types and constants
-    │   └── src/
-    │       ├── lib.rs
-    │       ├── types.rs            # VehicleData, MediaInfo, etc.
-    │       ├── errors.rs           # Error types
-    │       └── constants.rs        # Screen dimensions, D-Bus names
-    │
-    ├── starship-protocol/          # D-Bus interface definitions
-    │   └── src/
-    │       ├── lib.rs
-    │       └── vehicle.rs          # Vehicle service proxy
+    ├── starship-sdk/               # Applet SDK (High-level API)
+    ├── starship-protocol/          # D-Bus interface definitions & Types
+    ├── starship-common/            # Shared constants & error types
     │
     ├── starship-compositor/        # Wayland compositor
-    │   └── src/
-    │       ├── main.rs             # Entry point
-    │       ├── state.rs            # Compositor state & handlers
-    │       └── backends/
-    │           └── winit.rs        # Nested compositor backend
+    ├── starship-systemd/           # System state daemon (The Brain)
+    ├── starship-vehicled/          # Vehicle data daemon (Mock/OBD)
     │
-    ├── starship-shell/             # Dashboard UI (Slint)
-    │   ├── build.rs                # Slint compilation
-    │   └── src/
-    │       ├── main.rs             # Shell entry point
-    │       └── ui/
-    │           └── main_window.slint  # Dashboard layout
-    │
-        ├── starship-vehicled/          # Vehicle data daemon
-        │   └── src/
-        │       └── main.rs             # Mock data generator + D-Bus
-        │
-        └── starship-systemd/           # System state and configuration daemon
-            └── src/
-                ├── main.rs             # Entry point
-                ├── service.rs          # D-Bus interface implementation
-                ├── storage.rs          # Persistent JSON storage
-                └── secrets.rs          # Keyring secret management
-    ```
-    
-    ## Quick Start
-    
-    ### Prerequisites
-    
-    - Rust (stable, 1.75+)
-    - Linux with Wayland support
-    - Development libraries: `libwayland-dev`, `libxkbcommon-dev`
-    - **For Secrets:** `libdbus-1-dev` (for Secret Service API)
-    
-    ### Building
-    
-    ```bash
-    # Build all crates
-    cargo build
-    
-    # Build specific crates
-    cargo build -p starship-compositor
-    cargo build -p starship-shell
-    cargo build -p starship-vehicled
-    cargo build -p starship-systemd
-    ```
+    ├── starship-shell/             # Dashboard UI
+    ├── starship-statusbar/         # Top status bar
+    ├── starship-quicksettings/     # Bottom/Overlay controls
+    └── starship-apptemplate/       # Example SDK applet
+```
+
+## Quick Start
+
+### Prerequisites
+
+- Rust (stable, 1.75+)
+- Linux with Wayland support (running inside GNOME/KDE/Sway/Hyprland works)
+- Development libraries: `libwayland-dev`, `libxkbcommon-dev`
+- `libdbus-1-dev` (for Secret Service API)
 
 ### Running
 
-#### Option 1: Run Shell Standalone (Easiest)
+We provide a helper script to manage the multi-process environment.
+
+#### 1. Full Environment
+Starts the Compositor, System Daemon, Vehicle Mock, and all default UI shells.
+
 ```bash
-# Just run the shell UI - it has built-in mock data
-cargo run -p starship-shell
+./scripts/start-starship.sh full
 ```
 
-#### Option 2: Run with Compositor
-```bash
-# Terminal 1: Start the compositor
-cargo run -p starship-compositor
+#### 2. Development Mode
+Starts only the background daemons (System, Vehicle). Useful if you want to run a specific applet (like `starship-apptemplate`) manually to debug it.
 
-# Terminal 2: Run the shell inside the compositor
-WAYLAND_DISPLAY=wayland-2 cargo run -p starship-shell
+```bash
+# Terminal 1: Start daemons
+./scripts/start-starship.sh dev
+
+# Terminal 2: Run an applet
+cargo run -p starship-apptemplate
 ```
 
-#### Option 3: Full Stack with D-Bus
+#### 3. Run Example App
+Running the full environment? You can launch the template app to test the SDK:
+
 ```bash
-# Terminal 1: Start the compositor
-cargo run -p starship-compositor
-
-# Terminal 2: Start the vehicle data daemon
-cargo run -p starship-vehicled
-
-# Terminal 3: Run the shell
-WAYLAND_DISPLAY=wayland-2 cargo run -p starship-shell
+./scripts/start-starship.sh app
 ```
 
-### Testing D-Bus Service
+## Developing Applets
 
-```bash
-# Start the vehicle daemon
-cargo run -p starship-vehicled
+Create a new crate and add `starship-sdk` to your dependencies.
 
-# In another terminal, query the service:
-busctl --user introspect com.starship.Vehicle1 /com/starship/Vehicle1
+```rust
+// Cargo.toml
+[dependencies]
+starship-sdk = { path = "../../crates/starship-sdk" }
+tokio = { version = "1", features = ["full"] }
+```
 
-# Get a specific property:
-busctl --user get-property com.starship.Vehicle1 /com/starship/Vehicle1 com.starship.Vehicle1 Speed
+```rust
+// main.rs
+use starship_sdk::StarshipApp;
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let app = StarshipApp::new("com.my.applet").await?;
+    
+    // Media Control
+    let media = app.media_controller().await?;
+    
+    // Update state
+    media.update_state(PlaybackState::Playing, meta).await?;
+    
+    // ... UI loop ...
+}
 ```
 
 ## Configuration
@@ -190,68 +171,6 @@ Target display: **1280x800** (16:10 aspect ratio)
 |----------|-------|-------------|
 | `SCREEN_WIDTH` | 1280 | Display width in pixels |
 | `SCREEN_HEIGHT` | 800 | Display height in pixels |
-| `STATUS_BAR_HEIGHT` | 48 | Top status bar height |
-| `REFRESH_RATE` | 60 | Target FPS |
-
-## Technology Stack
-
-| Component | Technology | Purpose |
-|-----------|------------|---------|
-| Language | **Rust** | Memory safety, performance |
-| Compositor | **Smithay 0.7** | Wayland compositor library |
-| UI Framework | **Slint 1.9** | Declarative, reactive UI |
-| IPC | **D-Bus (zbus 5)** | Inter-process communication |
-| Event Loop | **calloop** | Async event handling |
-
-## Shell UI Components
-
-The dashboard includes:
-
-- **CircularGauge**: Round gauge for speed and RPM
-- **BarGauge**: Horizontal bar for fuel level
-- **StatusIndicator**: Compact status display for temp/battery
-- **Theme**: Dark automotive color scheme
-
-```slint
-// Example: Custom gauge component
-component CircularGauge inherits Rectangle {
-    in property <float> value;
-    in property <float> max-value: 100;
-    in property <color> gauge-color;
-    // ...
-}
-```
-
-## Development
-
-### Debug Logging
-
-```bash
-# Enable debug output
-RUST_LOG=starship=debug cargo run -p starship-compositor
-
-# Wayland protocol tracing
-WAYLAND_DEBUG=1 WAYLAND_DISPLAY=wayland-2 cargo run -p starship-shell
-
-# D-Bus monitoring
-dbus-monitor --session "interface='com.starship.Vehicle1'"
-```
-
-### Running Tests
-
-```bash
-cargo test --workspace
-```
-
-### Live UI Development
-
-Slint supports live preview - edit `.slint` files and see changes instantly:
-```bash
-# Install Slint VS Code extension for live preview
-# Or use the Slint viewer:
-cargo install slint-viewer
-slint-viewer crates/starship-shell/src/ui/main_window.slint
-```
 
 ## License
 

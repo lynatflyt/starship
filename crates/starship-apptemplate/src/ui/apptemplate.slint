@@ -1,8 +1,14 @@
-import { VerticalBox } from "std-widgets.slint";
+import { VerticalBox, HorizontalBox, Button } from "std-widgets.slint";
 
 export component AppTemplate inherits Window {
     in property <color> bg-color: #1e1e1e;
     in property <color> text-color: #ffffff;
+
+    // Media Properties
+    in property <bool> is-playing: false;
+    in property <string> media-title: "Not Playing";
+    callback toggle-play();
+
     property <bool> loaded: false;
 
     title: "AppTemplate";
@@ -33,20 +39,57 @@ export component AppTemplate inherits Window {
         VerticalBox {
             alignment: center;
             padding: 20px;
+            spacing: 20px;
 
             Text {
                 text: "App Template";
                 color: text-color;
-                font-size: 18px;
+                font-size: 24px;
+                font-weight: 700;
                 horizontal-alignment: center;
             }
 
             Text {
-                text: "Theme loaded from System1 D-Bus service";
+                text: "Demonstrating Starship SDK";
                 color: text-color;
-                font-size: 12px;
+                font-size: 14px;
                 horizontal-alignment: center;
                 opacity: 0.7;
+            }
+
+            // Media Demo Section
+            Rectangle {
+                background: #ffffff10;
+                border-radius: 8px;
+                height: 120px;
+
+                VerticalBox {
+                    alignment: center;
+
+                    Text {
+                        text: "Media Integration";
+                        color: text-color;
+                        font-size: 12px;
+                        opacity: 0.5;
+                        horizontal-alignment: center;
+                    }
+
+                    Text {
+                        text: root.media-title;
+                        color: text-color;
+                        font-size: 18px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+
+                    Button {
+                        text: root.is-playing ? "Pause" : "Play";
+                        clicked => {
+                            root.toggle-play();
+                        }
+                        width: 100px;
+                    }
+                }
             }
         }
     }

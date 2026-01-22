@@ -10,6 +10,8 @@ tracing-subscriber.workspace = true
 anyhow.workspace = true
 tokio.workspace = true
 zbus.workspace = true
+starship-sdk = { path = "../starship-sdk" }
+starship-protocol = { path = "../starship-protocol" }
 
 [build-dependencies]
 slint-build = "1.9"

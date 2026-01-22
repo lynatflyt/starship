@@ -1,22 +1,32 @@
+use crate::process::ProcessManager;
 use crate::secrets::SecretManager;
 use crate::storage::StorageManager;
+use starship_protocol::media::{MediaCommand, MediaMetadata, PlaybackState, PlaybackStatus};
+use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use tracing::info;
 use zbus::{
     fdo, interface,
+    object_server::SignalEmitter,
     zvariant::{OwnedValue, Str},
 };
 
 pub struct SystemService {
     storage: StorageManager,
     secrets: SecretManager,
+    process_manager: ProcessManager,
     theme: Arc<RwLock<String>>,
     distance_unit: Arc<RwLock<String>>,
     temp_unit: Arc<RwLock<String>>,
+
+    // Media State
+    // Map app_id -> (State, Metadata)
+    media_players: Arc<RwLock<HashMap<String, (PlaybackState, MediaMetadata)>>>,
+    active_media_app: Arc<RwLock<Option<String>>>,
 }
 
 impl SystemService {
-    pub fn new(storage: StorageManager) -> Self {
+    pub fn new(storage: StorageManager, process_manager: ProcessManager) -> Self {
         let secrets = SecretManager::new();
 
         let theme = storage
@@ -40,13 +50,15 @@ impl SystemService {
         Self {
             storage,
             secrets,
+            process_manager,
             theme: Arc::new(RwLock::new(theme)),
             distance_unit: Arc::new(RwLock::new(distance_unit)),
             temp_unit: Arc::new(RwLock::new(temp_unit)),
+            media_players: Arc::new(RwLock::new(HashMap::new())),
+            active_media_app: Arc::new(RwLock::new(None)),
         }
     }
 }
-
 #[interface(name = "com.starship.System1")]
 impl SystemService {
     async fn set_config(&self, app_id: String, key: String, value: OwnedValue) -> fdo::Result<()> {
@@ -102,6 +114,89 @@ impl SystemService {
             .get(&app_id, &key)
             .map_err(|e| fdo::Error::Failed(e.to_string()))
     }
+
+    // Media API
+
+    async fn register_media_player(&self, app_id: String) -> fdo::Result<()> {
+        info!("RegisterMediaPlayer: {}", app_id);
+        self.media_players
+            .write()
+            .unwrap()
+            .insert(app_id, (PlaybackState::default(), MediaMetadata::default()));
+        Ok(())
+    }
+
+    async fn update_media_state(
+        &self,
+        #[zbus(signal_context)] ctxt: SignalEmitter<'_>,
+        app_id: String,
+        state: PlaybackState,
+        meta: MediaMetadata,
+    ) -> fdo::Result<()> {
+        info!("UpdateMediaState: {} ({:?})", app_id, state.status);
+
+        {
+            let mut players = self.media_players.write().unwrap();
+            players.insert(app_id.clone(), (state.clone(), meta.clone()));
+        }
+
+        let should_broadcast = {
+            let mut active_app = self.active_media_app.write().unwrap();
+            // If this app is playing, it becomes active.
+            // If it was already active, we update.
+            // If no app is active, it becomes active.
+            if state.status == PlaybackStatus::Playing {
+                *active_app = Some(app_id.clone());
+                true
+            } else if let Some(current_active) = &*active_app {
+                current_active == &app_id
+            } else {
+                false
+            }
+        };
+
+        if should_broadcast {
+            Self::active_media_changed(&ctxt, &app_id, state, meta).await?;
+        }
+
+        Ok(())
+    }
+
+    async fn send_media_command(
+        &self,
+        #[zbus(signal_context)] ctxt: SignalEmitter<'_>,
+        command: MediaCommand,
+    ) -> fdo::Result<()> {
+        let target = {
+            let active = self.active_media_app.read().unwrap();
+            active.clone()
+        };
+
+        if let Some(app_id) = target {
+            info!("Dispatching command {:?} to {}", command.cmd, app_id);
+            Self::media_command(&ctxt, &app_id, command).await?;
+        } else {
+            info!("Ignored command {:?}: No active media app", command.cmd);
+        }
+        Ok(())
+    }
+
+    // Signals
+
+    #[zbus(signal)]
+    async fn active_media_changed(
+        ctxt: &SignalEmitter<'_>,
+        app_id: &str,
+        state: PlaybackState,
+        meta: MediaMetadata,
+    ) -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    async fn media_command(
+        ctxt: &SignalEmitter<'_>,
+        target_app_id: &str,
+        command: MediaCommand,
+    ) -> zbus::Result<()>;
 
     // Properties
 

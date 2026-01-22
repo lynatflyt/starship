@@ -10,6 +10,7 @@ members = [
     "crates/starship-apptemplate",
     "crates/starship-quicksettings",
     "crates/starship-systemd",
+    "crates/starship-sdk",
 ]
 
 [workspace.package]

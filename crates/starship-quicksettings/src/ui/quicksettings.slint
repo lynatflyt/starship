@@ -1,8 +1,18 @@
-import { VerticalBox } from "std-widgets.slint";
+import { VerticalBox, HorizontalBox, Button } from "std-widgets.slint";
 
 export component QuickSettings inherits Window {
     in property <color> bg-color: #1e1e1e;
     in property <color> text-color: #ffffff;
+
+    // Media Properties
+    in property <string> media-title: "No Media";
+    in property <string> media-artist: "--";
+    in property <bool> is-playing: false;
+
+    callback play-pause();
+    callback next();
+    callback previous();
+
     property <bool> loaded: false;
 
     title: "QuickSettings";
@@ -31,22 +41,88 @@ export component QuickSettings inherits Window {
         }
 
         VerticalBox {
-            alignment: center;
+            alignment: start;
             padding: 20px;
+            spacing: 20px;
 
             Text {
-                text: "QuickSettings Panel";
+                text: "QuickSettings";
                 color: text-color;
-                font-size: 18px;
-                horizontal-alignment: center;
+                font-size: 24px;
+                font-weight: 700;
             }
 
-            Text {
-                text: "Theme loaded from System1 D-Bus service";
-                color: text-color;
-                font-size: 12px;
-                horizontal-alignment: center;
-                opacity: 0.7;
+            // Media Player Card
+            Rectangle {
+                background: #ffffff10;
+                border-radius: 12px;
+                height: 120px;
+
+                VerticalBox {
+                    padding: 10px;
+                    alignment: center;
+                    spacing: 10px;
+
+                    VerticalBox {
+                        spacing: 4px;
+                        Text {
+                            text: root.media-title;
+                            color: text-color;
+                            font-size: 18px;
+                            horizontal-alignment: center;
+                            overflow: elide;
+                        }
+
+                        Text {
+                            text: root.media-artist;
+                            color: text-color;
+                            font-size: 14px;
+                            opacity: 0.7;
+                            horizontal-alignment: center;
+                            overflow: elide;
+                        }
+                    }
+
+                    HorizontalBox {
+                        alignment: center;
+                        spacing: 20px;
+
+                        Button {
+                            text: "Prev";
+                            width: 60px;
+                            clicked => {
+                                root.previous();
+                            }
+                        }
+
+                        Button {
+                            text: root.is-playing ? "Pause" : "Play";
+                            width: 80px;
+                            primary: true;
+                            clicked => {
+                                root.play-pause();
+                            }
+                        }
+
+                        Button {
+                            text: "Next";
+                            width: 60px;
+                            clicked => {
+                                root.next();
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Placeholder for other toggles
+            HorizontalBox {
+                alignment: center;
+                Text {
+                    text: "System Controls Placeholder";
+                    color: text-color;
+                    opacity: 0.3;
+                }
             }
         }
     }

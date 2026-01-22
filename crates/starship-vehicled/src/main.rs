@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 use tokio::time::{interval, Duration};
-use tracing::{info, debug};
+use tracing::{debug, info};
 use tracing_subscriber::{fmt, prelude::*, EnvFilter};
 use zbus::{connection::Builder as ConnectionBuilder, interface};
 
@@ -108,10 +108,16 @@ async fn main() -> Result<()> {
     println!("  Path: {}", DBUS_VEHICLE_PATH);
     println!();
     println!("  Test with:");
-    println!("  busctl --user introspect {} {}", DBUS_VEHICLE_NAME, DBUS_VEHICLE_PATH);
+    println!(
+        "  busctl --user introspect {} {}",
+        DBUS_VEHICLE_NAME, DBUS_VEHICLE_PATH
+    );
     println!();
     println!("  Get property:");
-    println!("  busctl --user get-property {} {} com.starship.Vehicle1 Speed", DBUS_VEHICLE_NAME, DBUS_VEHICLE_PATH);
+    println!(
+        "  busctl --user get-property {} {} com.starship.Vehicle1 Speed",
+        DBUS_VEHICLE_NAME, DBUS_VEHICLE_PATH
+    );
     println!();
     println!("  Press Ctrl+C to exit");
     println!("========================================\n");
@@ -156,16 +162,6 @@ async fn generate_mock_data(state: Arc<RwLock<VehicleState>>) {
             state.coolant_temp = coolant;
             state.engine_load = load;
             state.battery_voltage = battery;
-        }
-
-        // Log every 5 seconds
-        if tick % 50 == 0 {
-            debug!(
-                speed = format!("{:.1}", speed),
-                rpm = rpm,
-                fuel = format!("{:.1}", fuel),
-                "Vehicle data update"
-            );
         }
     }
 }

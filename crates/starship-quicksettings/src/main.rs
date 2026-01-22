@@ -1,53 +1,15 @@
 use anyhow::Result;
+use futures_util::StreamExt;
 use slint::ComponentHandle;
+use starship_protocol::media::{MediaCommand, MediaCommandType};
+use starship_sdk::StarshipApp;
 use tracing::{info, warn};
 use tracing_subscriber::{fmt, prelude::*, EnvFilter};
-use zbus::proxy;
 
 slint::include_modules!();
 
-/// D-Bus proxy for the Starship System1 service
-#[proxy(
-    interface = "com.starship.System1",
-    default_service = "com.starship.System1",
-    default_path = "/com/starship/System1"
-)]
-trait System1 {
-    /// Get the current system theme
-    #[zbus(property)]
-    fn theme(&self) -> zbus::Result<String>;
-}
-
-/// Theme colors for light and dark modes
-struct ThemeColors {
-    background: u32,
-    text: u32,
-}
-
-impl ThemeColors {
-    fn dark() -> Self {
-        Self {
-            background: 0xFF1e1e1e, // Dark gray
-            text: 0xFFffffff,       // White
-        }
-    }
-
-    fn light() -> Self {
-        Self {
-            background: 0xFFf5f5f5, // Light gray
-            text: 0xFF1e1e1e,       // Dark gray
-        }
-    }
-
-    fn from_theme_name(name: &str) -> Self {
-        match name {
-            "light" => Self::light(),
-            "dark" | _ => Self::dark(), // Default to dark
-        }
-    }
-}
-
-fn main() -> Result<()> {
+#[tokio::main]
+async fn main() -> Result<()> {
     tracing_subscriber::registry()
         .with(fmt::layer())
         .with(EnvFilter::from_default_env().add_directive("starship=debug".parse()?))
@@ -55,58 +17,87 @@ fn main() -> Result<()> {
 
     info!("Starting QuickSettings");
 
-    let window = QuickSettings::new()?;
+    // Initialize SDK
+    let app = StarshipApp::new("com.starship.quicksettings").await?;
+    let proxy = app.system_proxy();
 
-    // Try to fetch theme from D-Bus System1 service
-    let theme_colors = match fetch_theme_from_dbus() {
-        Ok(theme_name) => {
-            info!("Fetched theme from System1 service: {}", theme_name);
-            ThemeColors::from_theme_name(&theme_name)
-        }
-        Err(e) => {
-            warn!(
-                "Failed to fetch theme from D-Bus, using default dark theme: {}",
-                e
-            );
-            ThemeColors::dark()
-        }
+    // Create UI
+    let window = QuickSettings::new()?;
+    let _window_handle = window.as_weak();
+
+    // --- Theme Logic ---
+    // For now, raw call via proxy since SDK config isn't ready
+    let theme_name = proxy.theme().await.unwrap_or_else(|_| "dark".to_string());
+    let (bg, text) = if theme_name == "light" {
+        (0xFFf5f5f5, 0xFF1e1e1e)
+    } else {
+        (0xFF1e1e1e, 0xFFffffff)
     };
 
-    // Check for background color argument (overrides D-Bus theme)
-    let args: Vec<String> = std::env::args().collect();
-    if let Some(pos) = args.iter().position(|arg| arg == "--bg-color") {
-        if let Some(color_str) = args.get(pos + 1) {
-            let hex = color_str.trim_start_matches('#');
-            if let Ok(color_val) = u32::from_str_radix(hex, 16) {
-                let argb = if hex.len() <= 6 {
-                    0xFF000000 | color_val
-                } else {
-                    color_val
-                };
-                window.set_bg_color(slint::Color::from_argb_encoded(argb));
-                info!("Applied background color from CLI argument");
+    window.set_bg_color(slint::Color::from_argb_encoded(bg));
+    window.set_text_color(slint::Color::from_argb_encoded(text));
+
+    // --- Media Controls ---
+
+    // 1. Listen for updates
+    let mut media_stream = proxy.receive_active_media_changed().await?;
+    let win_weak = window.as_weak();
+
+    tokio::spawn(async move {
+        while let Some(signal) = media_stream.next().await {
+            if let Ok(args) = signal.args() {
+                let meta = args.meta;
+                let state = args.state;
+                let is_playing = state.status == starship_protocol::media::PlaybackStatus::Playing;
+
+                if let Some(win) = win_weak.upgrade() {
+                    win.set_media_title(meta.title.into());
+                    win.set_media_artist(meta.artist.into());
+                    win.set_is_playing(is_playing);
+                }
             }
         }
-    } else {
-        // Apply theme colors from D-Bus
-        window.set_bg_color(slint::Color::from_argb_encoded(theme_colors.background));
-        window.set_text_color(slint::Color::from_argb_encoded(theme_colors.text));
-    }
+    });
+
+    // 2. Handle buttons
+    let proxy_clone = proxy.clone();
+    window.on_play_pause(move || {
+        let p = proxy_clone.clone();
+        tokio::spawn(async move {
+            let cmd = MediaCommand {
+                cmd: MediaCommandType::PlayPause,
+                seek_position_ms: 0,
+            };
+            if let Err(e) = p.send_media_command(cmd).await {
+                warn!("Failed to send PlayPause: {}", e);
+            }
+        });
+    });
+
+    let proxy_clone = proxy.clone();
+    window.on_next(move || {
+        let p = proxy_clone.clone();
+        tokio::spawn(async move {
+            let cmd = MediaCommand {
+                cmd: MediaCommandType::Next,
+                seek_position_ms: 0,
+            };
+            let _ = p.send_media_command(cmd).await;
+        });
+    });
+
+    let proxy_clone = proxy.clone();
+    window.on_previous(move || {
+        let p = proxy_clone.clone();
+        tokio::spawn(async move {
+            let cmd = MediaCommand {
+                cmd: MediaCommandType::Previous,
+                seek_position_ms: 0,
+            };
+            let _ = p.send_media_command(cmd).await;
+        });
+    });
 
     window.run()?;
     Ok(())
-}
-
-/// Fetch the current theme from the D-Bus System1 service
-fn fetch_theme_from_dbus() -> Result<String> {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-
-    rt.block_on(async {
-        let connection = zbus::Connection::session().await?;
-        let proxy = System1Proxy::new(&connection).await?;
-        let theme = proxy.theme().await?;
-        Ok(theme)
-    })
 }

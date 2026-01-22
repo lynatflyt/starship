@@ -1,3 +1,4 @@
+use crate::media::{MediaCommand as MediaCmd, MediaMetadata, PlaybackState};
 use starship_common::{DBUS_SYSTEM_NAME, DBUS_SYSTEM_PATH};
 use zbus::proxy;
 use zbus::zvariant::OwnedValue;
@@ -16,15 +17,43 @@ pub trait System {
     fn get_config(&self, app_id: &str, key: &str) -> zbus::Result<OwnedValue>;
 
     /// Store a secure secret for a specific app
-    /// 
+    ///
     /// Note: In a real implementation, we would verify the caller's identity.
     fn set_secret(&self, app_id: &str, key: &str, value: &str) -> zbus::Result<()>;
 
     /// Retrieve a secure secret for a specific app
     fn get_secret(&self, app_id: &str, key: &str) -> zbus::Result<String>;
 
-    // Global System Properties
+    // Media API
 
+    /// Register the calling app as a media player
+    fn register_media_player(&self, app_id: &str) -> zbus::Result<()>;
+
+    /// Update media state for the app
+    fn update_media_state(
+        &self,
+        app_id: &str,
+        state: PlaybackState,
+        meta: MediaMetadata,
+    ) -> zbus::Result<()>;
+
+    /// Send a command to the active media player
+    fn send_media_command(&self, command: MediaCmd) -> zbus::Result<()>;
+
+    /// Signal: Active media player or state changed (broadcast to UI)
+    #[zbus(signal)]
+    fn active_media_changed(
+        &self,
+        app_id: &str,
+        state: PlaybackState,
+        meta: MediaMetadata,
+    ) -> zbus::Result<()>;
+
+    /// Signal: Command sent from System/UI to a specific App
+    #[zbus(signal)]
+    fn media_command(&self, target_app_id: &str, command: MediaCmd) -> zbus::Result<()>;
+
+    // Global System Properties
     /// Current system theme ("dark", "light", "auto")
     #[zbus(property)]
     fn theme(&self) -> zbus::Result<String>;

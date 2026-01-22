@@ -4475,6 +4475,8 @@ dependencies = [
  "anyhow",
  "slint",
  "slint-build",
+ "starship-protocol",
+ "starship-sdk",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -4521,11 +4523,26 @@ name = "starship-quicksettings"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "futures-util",
  "slint",
  "slint-build",
+ "starship-protocol",
+ "starship-sdk",
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "zbus 5.13.1",
+]
+
+[[package]]
+name = "starship-sdk"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "futures-util",
+ "serde",
+ "starship-protocol",
+ "tokio",
  "zbus 5.13.1",
 ]
 

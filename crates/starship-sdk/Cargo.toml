@@ -1,0 +1,12 @@
+[package]
+name = "starship-sdk"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+starship-protocol = { workspace = true }
+zbus = { workspace = true, features = ["tokio"] }
+tokio = { workspace = true }
+serde = { workspace = true }
+futures-util = "0.3"
+anyhow = "1.0"
