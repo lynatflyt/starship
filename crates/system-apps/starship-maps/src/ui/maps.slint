@@ -1,0 +1,31 @@
+import { VerticalBox, Button } from "std-widgets.slint";
+
+export component Maps inherits Window {
+    in property <color> bg-color: #1e1e1e;
+
+    title: "Maps";
+    no-frame: true;
+    background: transparent;
+
+    Rectangle {
+        background: bg-color;
+        border-radius: 16px;
+
+        VerticalBox {
+            alignment: center;
+            Text {
+                text: "Navigation System";
+                color: white;
+                font-size: 24px;
+                horizontal-alignment: center;
+            }
+
+            Text {
+                text: "Map Placeholder";
+                color: #888888;
+                font-size: 14px;
+                horizontal-alignment: center;
+            }
+        }
+    }
+}

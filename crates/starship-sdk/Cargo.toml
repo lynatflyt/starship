@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 starship-protocol = { workspace = true }
+starship-common = { workspace = true }
 zbus = { workspace = true, features = ["tokio"] }
 tokio = { workspace = true }
 serde = { workspace = true }

@@ -4,8 +4,8 @@ use smithay::{
         renderer::{
             damage::OutputDamageTracker,
             element::{
-                solid::SolidColorRenderElement,
-                surface::WaylandSurfaceRenderElement, AsRenderElements, Element, Kind, RenderElement,
+                solid::SolidColorRenderElement, surface::WaylandSurfaceRenderElement,
+                AsRenderElements, Element, Kind, RenderElement,
             },
             gles::{GlesError, GlesFrame, GlesRenderer},
         },
@@ -13,12 +13,9 @@ use smithay::{
     },
     output::{Mode, Output, PhysicalProperties, Subpixel},
     reexports::calloop::EventLoop,
-    utils::{Physical, Point, Rectangle, Scale, Transform},
-    wayland::{
-        seat::WaylandFocus,
-        socket::ListeningSocketSource,
-    },
     reexports::wayland_server::Resource,
+    utils::{Physical, Point, Rectangle, Scale, Transform},
+    wayland::{seat::WaylandFocus, socket::ListeningSocketSource},
 };
 use starship_common::FRAME_TIME_MS;
 use std::{sync::Arc, time::Duration};
@@ -86,11 +83,20 @@ impl RenderElement<GlesRenderer> for CompositorRenderElement {
         opaque_regions: &[Rectangle<i32, Physical>],
     ) -> Result<(), GlesError> {
         match self {
-            CompositorRenderElement::Solid(e) => {
-                <SolidColorRenderElement as RenderElement<GlesRenderer>>::draw(e, frame, src, dst, damage, opaque_regions)
-            }
+            CompositorRenderElement::Solid(e) => <SolidColorRenderElement as RenderElement<
+                GlesRenderer,
+            >>::draw(
+                e, frame, src, dst, damage, opaque_regions
+            ),
             CompositorRenderElement::Surface(e) => {
-                <WaylandSurfaceRenderElement<GlesRenderer> as RenderElement<GlesRenderer>>::draw(e, frame, src, dst, damage, opaque_regions)
+                <WaylandSurfaceRenderElement<GlesRenderer> as RenderElement<GlesRenderer>>::draw(
+                    e,
+                    frame,
+                    src,
+                    dst,
+                    damage,
+                    opaque_regions,
+                )
             }
         }
     }
@@ -232,11 +238,11 @@ pub fn run() -> Result<()> {
     // Spawn order determines zone assignment:
     // 1. Status Bar (top, 80px) - first spawned
     // 2. QuickSettings (bottom, 80px) - second spawned
-    // 3. AppTemplate (center, fills remaining) - third spawned
+    // 3. Music (center, fills remaining) - third spawned
     let apps = [
         ("starship-statusbar", "StatusBar"),
         ("starship-quicksettings", "QuickSettings"),
-        ("starship-apptemplate", "AppTemplate"),
+        ("starship-music", "Music"),
     ];
 
     for (binary_name, zone_name) in apps.iter() {
@@ -244,10 +250,16 @@ pub fn run() -> Result<()> {
         if app_path.exists() {
             match std::process::Command::new(&app_path).spawn() {
                 Ok(_) => info!("Spawned '{}' for zone '{}'", binary_name, zone_name),
-                Err(e) => error!("Failed to spawn '{}' for zone '{}': {}", binary_name, zone_name, e),
+                Err(e) => error!(
+                    "Failed to spawn '{}' for zone '{}': {}",
+                    binary_name, zone_name, e
+                ),
             }
         } else {
-            warn!("Could not find '{}' at {:?}, skipping.", binary_name, app_path);
+            warn!(
+                "Could not find '{}' at {:?}, skipping.",
+                binary_name, app_path
+            );
         }
         // Delay ensures correct spawn order for zone assignment
         std::thread::sleep(Duration::from_millis(300));
@@ -274,42 +286,38 @@ pub fn run() -> Result<()> {
                 let screen_h = size.h as i32;
 
                 // Layout constants (must match state.rs)
-                let padding = 8;
                 let status_bar_height = 80;
                 let quick_settings_height = 240;
-                let content_width = screen_w - 2 * padding;
 
                 // Calculate main content height
-                let top = status_bar_height + 2 * padding;
-                let bottom = quick_settings_height + 2 * padding;
+                let top = status_bar_height;
+                let bottom = quick_settings_height;
                 let main_h = (screen_h - top - bottom).max(100);
 
                 // Collect all windows first
                 let all_windows: Vec<_> = state.space.elements().cloned().collect();
 
-                info!("Resize: found {} windows in space, {} slots tracked",
-                      all_windows.len(), state.window_slots.len());
+                info!(
+                    "Resize: found {} windows in space, {} slots tracked",
+                    all_windows.len(),
+                    state.window_slots.len()
+                );
 
                 // Process each window
                 for window in all_windows {
-                    let slot = window.wl_surface()
-                        .and_then(|s| {
-                            let surface_key = format!("{:?}", s.id());
-                            state.window_slots.get(&surface_key).copied()
-                        });
+                    let slot = window.wl_surface().and_then(|s| {
+                        let surface_key = format!("{:?}", s.id());
+                        state.window_slots.get(&surface_key).copied()
+                    });
 
                     if let Some(slot) = slot {
                         let (new_size, new_pos) = match slot {
-                            WindowSlot::StatusBar => {
-                                ((content_width, status_bar_height), (padding, padding))
-                            }
-                            WindowSlot::QuickSettings => {
-                                ((content_width, quick_settings_height),
-                                 (padding, screen_h - quick_settings_height - padding))
-                            }
-                            WindowSlot::MainContent => {
-                                ((content_width, main_h), (padding, top))
-                            }
+                            WindowSlot::StatusBar => ((screen_w, status_bar_height), (0, 0)),
+                            WindowSlot::QuickSettings => (
+                                (screen_w, quick_settings_height),
+                                (0, screen_h - quick_settings_height),
+                            ),
+                            WindowSlot::MainContent => ((screen_w, main_h), (0, top)),
                         };
 
                         if let Some(toplevel) = window.toplevel() {
@@ -320,7 +328,10 @@ pub fn run() -> Result<()> {
                         }
 
                         state.space.map_element(window, Point::from(new_pos), false);
-                        info!("Resize: {:?} -> size {:?}, pos {:?}", slot, new_size, new_pos);
+                        info!(
+                            "Resize: {:?} -> size {:?}, pos {:?}",
+                            slot, new_size, new_pos
+                        );
                     } else {
                         warn!("Resize: window without slot found");
                     }
@@ -359,8 +370,7 @@ pub fn run() -> Result<()> {
         }
 
         // Run calloop event loop iteration (handles new connections via socket source)
-        if let Err(e) =
-            event_loop.dispatch(Some(Duration::from_millis(FRAME_TIME_MS)), &mut state)
+        if let Err(e) = event_loop.dispatch(Some(Duration::from_millis(FRAME_TIME_MS)), &mut state)
         {
             error!("Event loop error: {:?}", e);
             break;
@@ -396,13 +406,29 @@ fn render_frame(
     // Slots definitions (used for layout)
     let _slots: [((i32, i32), (i32, i32), [f32; 4]); 4] = [
         // Top-left (dark red)
-        ((margin, start_y + margin), (half_w - 2 * margin, half_h - 2 * margin), [0.3, 0.1, 0.1, 1.0]),
+        (
+            (margin, start_y + margin),
+            (half_w - 2 * margin, half_h - 2 * margin),
+            [0.3, 0.1, 0.1, 1.0],
+        ),
         // Top-right (dark green)
-        ((half_w + margin, start_y + margin), (half_w - 2 * margin, half_h - 2 * margin), [0.1, 0.3, 0.1, 1.0]),
+        (
+            (half_w + margin, start_y + margin),
+            (half_w - 2 * margin, half_h - 2 * margin),
+            [0.1, 0.3, 0.1, 1.0],
+        ),
         // Bottom-left (dark blue)
-        ((margin, start_y + half_h + margin), (half_w - 2 * margin, half_h - 2 * margin), [0.1, 0.1, 0.3, 1.0]),
+        (
+            (margin, start_y + half_h + margin),
+            (half_w - 2 * margin, half_h - 2 * margin),
+            [0.1, 0.1, 0.3, 1.0],
+        ),
         // Bottom-right (dark yellow)
-        ((half_w + margin, start_y + half_h + margin), (half_w - 2 * margin, half_h - 2 * margin), [0.3, 0.3, 0.1, 1.0]),
+        (
+            (half_w + margin, start_y + half_h + margin),
+            (half_w - 2 * margin, half_h - 2 * margin),
+            [0.3, 0.3, 0.1, 1.0],
+        ),
     ];
 
     // Count windows in space
@@ -412,18 +438,20 @@ fn render_frame(
     for window in state.space.elements() {
         let location = state.space.element_location(window).unwrap_or_default();
 
-        let window_elements: Vec<WaylandSurfaceRenderElement<GlesRenderer>> = window
-            .render_elements::<WaylandSurfaceRenderElement<GlesRenderer>>(
+        let window_elements: Vec<WaylandSurfaceRenderElement<GlesRenderer>> =
+            window.render_elements::<WaylandSurfaceRenderElement<GlesRenderer>>(
                 renderer,
                 location.to_physical_precise_round(Scale::from(1.0)),
                 Scale::from(1.0),
                 1.0,
             );
 
-        render_elements.extend(window_elements.into_iter().map(CompositorRenderElement::from));
+        render_elements.extend(
+            window_elements
+                .into_iter()
+                .map(CompositorRenderElement::from),
+        );
     }
-
-
 
     // Render output with off-white background
     let render_result = damage_tracker.render_output(

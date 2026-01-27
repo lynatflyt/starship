@@ -1,9 +1,10 @@
 use anyhow::Result;
 use futures_util::StreamExt;
-use starship_protocol::{
-    media::{MediaCommand, MediaMetadata, PlaybackState},
-    SystemProxy,
+// Re-export media types for SDK users
+pub use starship_protocol::media::{
+    MediaActionType, MediaCommand, MediaCommandType, MediaMetadata, PlaybackState, PlaybackStatus,
 };
+use starship_protocol::SystemProxy;
 use tokio::sync::broadcast;
 use zbus::Connection;
 

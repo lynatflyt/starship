@@ -4510,6 +4510,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "starship-maps"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "slint",
+ "slint-build",
+ "starship-sdk",
+ "tokio",
+]
+
+[[package]]
+name = "starship-music"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "slint",
+ "slint-build",
+ "starship-sdk",
+ "tokio",
+]
+
+[[package]]
 name = "starship-protocol"
 version = "0.1.0"
 dependencies = [
@@ -4541,6 +4563,7 @@ dependencies = [
  "anyhow",
  "futures-util",
  "serde",
+ "starship-common",
  "starship-protocol",
  "tokio",
  "zbus 5.13.1",

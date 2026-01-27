@@ -14,6 +14,7 @@ use smithay::{
         },
     },
     utils::{Clock, Monotonic, Point, Size},
+    wayland::seat::WaylandFocus,
     wayland::{
         buffer::BufferHandler,
         compositor::{CompositorClientState, CompositorHandler, CompositorState},
@@ -30,7 +31,6 @@ use smithay::{
         },
         shm::{ShmHandler, ShmState},
     },
-    wayland::seat::WaylandFocus,
 };
 use std::{collections::HashMap, sync::LazyLock};
 use tracing::{debug, info};
@@ -129,7 +129,11 @@ impl Starship {
     }
 
     /// Calculate the position for a window based on its slot and actual height
-    pub fn calculate_window_position(&self, slot: WindowSlot, window_height: i32) -> Point<i32, smithay::utils::Logical> {
+    pub fn calculate_window_position(
+        &self,
+        slot: WindowSlot,
+        window_height: i32,
+    ) -> Point<i32, smithay::utils::Logical> {
         let (_screen_w, screen_h) = if let Some(output) = &self.output {
             if let Some(mode) = output.current_mode() {
                 (mode.size.w, mode.size.h)
@@ -141,21 +145,20 @@ impl Starship {
         };
 
         // Layout constants (must match new_toplevel)
-        let padding = 8;
         let status_bar_height = 80;
 
         match slot {
             WindowSlot::StatusBar => {
-                // Status bar at top with padding
-                Point::from((padding, padding))
+                // Status bar at top
+                Point::from((0, 0))
             }
             WindowSlot::QuickSettings => {
-                // QuickSettings at bottom with padding
-                Point::from((padding, screen_h - window_height - padding))
+                // QuickSettings at bottom
+                Point::from((0, screen_h - window_height))
             }
             WindowSlot::MainContent => {
-                // Main content below status bar with padding
-                Point::from((padding, status_bar_height + 2 * padding))
+                // Main content below status bar
+                Point::from((0, status_bar_height))
             }
         }
     }
@@ -188,17 +191,18 @@ impl Starship {
         };
 
         // Layout constants (must match new_toplevel)
-        let padding = 8;
         let status_bar_height = 80;
         let quick_settings_height = 240;
 
-        let top = status_bar_height + 2 * padding;
-        let bottom = quick_settings_height + 2 * padding;
+        let top = status_bar_height;
+        let bottom = quick_settings_height;
         let main_height = (screen_h - top - bottom).max(100);
-        let main_width = screen_w - 2 * padding;
+        let main_width = screen_w;
 
         // Collect windows to reconfigure (to avoid borrow conflict)
-        let windows_to_update: Vec<_> = self.space.elements()
+        let windows_to_update: Vec<_> = self
+            .space
+            .elements()
             .filter_map(|window| {
                 let wl_surf = window.wl_surface()?;
                 let surface_key = format!("{:?}", wl_surf.id());
@@ -220,7 +224,7 @@ impl Starship {
                 toplevel.send_configure();
 
                 // Also update the window position
-                let new_pos = Point::from((padding, top));
+                let new_pos = Point::from((0, top));
                 self.space.map_element(window, new_pos, false);
 
                 debug!(
@@ -260,18 +264,27 @@ impl CompositorHandler for Starship {
 
         // Check if the surface has a buffer attached
         let has_buffer = compositor::with_states(surface, |states| {
-            states.cached_state.get::<compositor::SurfaceAttributes>().current().buffer.is_some()
+            states
+                .cached_state
+                .get::<compositor::SurfaceAttributes>()
+                .current()
+                .buffer
+                .is_some()
         });
         debug!("Surface {:?} has_buffer: {}", surface.id(), has_buffer);
 
         // Find the window for this surface and update it
-        let window_info: Option<(Window, WindowSlot, bool)> = self.space.elements()
-            .find_map(|window| {
+        let window_info: Option<(Window, WindowSlot, bool)> =
+            self.space.elements().find_map(|window| {
                 let wl_surf = window.wl_surface()?;
                 if &*wl_surf == surface {
                     let surface_key = format!("{:?}", wl_surf.id());
                     let slot = self.window_slots.get(&surface_key).copied();
-                    Some((window.clone(), slot.unwrap_or(WindowSlot::MainContent), has_buffer))
+                    Some((
+                        window.clone(),
+                        slot.unwrap_or(WindowSlot::MainContent),
+                        has_buffer,
+                    ))
                 } else {
                     None
                 }
@@ -283,8 +296,10 @@ impl CompositorHandler for Starship {
             // If this is a first commit with a buffer, reposition based on actual geometry
             if has_buf {
                 let geometry = window.geometry();
-                info!("Window commit with buffer: slot={:?}, geometry={}x{} at ({},{})",
-                      slot, geometry.size.w, geometry.size.h, geometry.loc.x, geometry.loc.y);
+                info!(
+                    "Window commit with buffer: slot={:?}, geometry={}x{} at ({},{})",
+                    slot, geometry.size.w, geometry.size.h, geometry.loc.x, geometry.loc.y
+                );
 
                 // Calculate correct position based on actual geometry
                 let new_pos = self.calculate_window_position(slot, geometry.size.h);
@@ -369,18 +384,21 @@ impl XdgShellHandler for Starship {
     }
 
     fn new_toplevel(&mut self, surface: ToplevelSurface) {
-        info!("New toplevel window created - slot {}", self.next_window_slot);
+        info!(
+            "New toplevel window created - slot {}",
+            self.next_window_slot
+        );
         debug!("Toplevel surface: {:?}", surface.wl_surface().id());
 
         // Get screen size from output
         let (w, h) = if let Some(output) = &self.output {
-             if let Some(mode) = output.current_mode() {
-                 (mode.size.w, mode.size.h)
-             } else {
-                 (1280_i32, 800_i32)
-             }
+            if let Some(mode) = output.current_mode() {
+                (mode.size.w, mode.size.h)
+            } else {
+                (1280_i32, 800_i32)
+            }
         } else {
-             (1280_i32, 800_i32)
+            (1280_i32, 800_i32)
         };
 
         // Assign slot based on spawn order:
@@ -396,25 +414,24 @@ impl XdgShellHandler for Starship {
 
         // Calculate initial position and size based on slot
         // Layout constants
-        let padding = 8; // Gap between windows
         let status_bar_height = 80;
         let quick_settings_height = 240; // 3x the status bar
 
         let (pos, size) = match slot {
             WindowSlot::StatusBar => {
-                // Top bar with padding
-                ((padding, padding), (w - 2 * padding, status_bar_height))
+                // Top bar
+                ((0, 0), (w, status_bar_height))
             }
             WindowSlot::QuickSettings => {
-                // Bottom bar with padding
-                ((padding, h - quick_settings_height - padding), (w - 2 * padding, quick_settings_height))
+                // Bottom bar
+                ((0, h - quick_settings_height), (w, quick_settings_height))
             }
             WindowSlot::MainContent => {
-                // Main content between bars with padding
-                let top = status_bar_height + 2 * padding;
-                let bottom = quick_settings_height + 2 * padding;
+                // Main content between bars
+                let top = status_bar_height;
+                let bottom = quick_settings_height;
                 let main_h = (h - top - bottom).max(100);
-                ((padding, top), (w - 2 * padding, main_h))
+                ((0, top), (w, main_h))
             }
         };
 
@@ -422,7 +439,10 @@ impl XdgShellHandler for Starship {
             state.size = Some(Size::from(size));
         });
 
-        info!("Sending configure: size={}x{}, pos=({},{}), slot={:?}", size.0, size.1, pos.0, pos.1, slot);
+        info!(
+            "Sending configure: size={}x{}, pos=({},{}), slot={:?}",
+            size.0, size.1, pos.0, pos.1, slot
+        );
         surface.send_configure();
 
         // Create window and map immediately (like Anvil does)
@@ -442,13 +462,17 @@ impl XdgShellHandler for Starship {
         info!("Toplevel destroyed");
 
         // Find and remove window
-        let to_remove: Option<Window> = self.space.elements().find(|w| {
-            if let Some(wl_surf) = w.wl_surface() {
-                &*wl_surf == surface.wl_surface()
-            } else {
-                false
-            }
-        }).cloned();
+        let to_remove: Option<Window> = self
+            .space
+            .elements()
+            .find(|w| {
+                if let Some(wl_surf) = w.wl_surface() {
+                    &*wl_surf == surface.wl_surface()
+                } else {
+                    false
+                }
+            })
+            .cloned();
 
         if let Some(window) = to_remove {
             self.space.unmap_elem(&window);
@@ -491,7 +515,11 @@ impl XdgDecorationHandler for Starship {
         info!("Decoration configured: server-side (no title bars)");
     }
 
-    fn request_mode(&mut self, toplevel: ToplevelSurface, _mode: smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode) {
+    fn request_mode(
+        &mut self,
+        toplevel: ToplevelSurface,
+        _mode: smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode,
+    ) {
         use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode;
         // Always force server-side decorations regardless of client request
         toplevel.with_pending_state(|state| {

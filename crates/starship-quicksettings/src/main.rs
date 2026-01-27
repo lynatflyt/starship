@@ -47,14 +47,26 @@ async fn main() -> Result<()> {
         while let Some(signal) = media_stream.next().await {
             if let Ok(args) = signal.args() {
                 let meta = args.meta;
+
                 let state = args.state;
+
                 let is_playing = state.status == starship_protocol::media::PlaybackStatus::Playing;
 
-                if let Some(win) = win_weak.upgrade() {
-                    win.set_media_title(meta.title.into());
-                    win.set_media_artist(meta.artist.into());
-                    win.set_is_playing(is_playing);
-                }
+                info!(
+                    "QS: Received Media Update: status={:?}, is_playing={}",
+                    state.status, is_playing
+                );
+
+                let _ = slint::invoke_from_event_loop({
+                    let w_weak = win_weak.clone();
+                    move || {
+                        if let Some(win) = w_weak.upgrade() {
+                            win.set_media_title(meta.title.into());
+                            win.set_media_artist(meta.artist.into());
+                            win.set_is_playing(is_playing);
+                        }
+                    }
+                });
             }
         }
     });

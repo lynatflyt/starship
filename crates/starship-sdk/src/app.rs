@@ -1,4 +1,5 @@
 use crate::media::MediaController;
+use crate::theme::ThemeController;
 use anyhow::Result;
 use starship_protocol::SystemProxy;
 use zbus::Connection;
@@ -30,6 +31,11 @@ impl StarshipApp {
             self.system_proxy.clone(),
         )
         .await
+    }
+
+    /// Create a ThemeController to access system colors
+    pub fn theme_controller(&self) -> ThemeController<'_> {
+        ThemeController::new(&self.system_proxy)
     }
 
     /// Access the underlying system proxy

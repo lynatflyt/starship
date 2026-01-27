@@ -55,7 +55,13 @@ function start_systemd_background {
 function start_systemd_foreground {
     echo "Starting System Daemon (Foreground CLI)..."
     echo "NOTE: Type 'help' to manage services."
-    cargo run -p starship-systemd -- --cli --service statusbar ./target/debug/starship-statusbar --service quicksettings ./target/debug/starship-quicksettings
+    cargo run -p starship-systemd -- \
+        --cli \
+        --service statusbar ./target/debug/starship-statusbar \
+        --service quicksettings ./target/debug/starship-quicksettings \
+        --service apptemplate ./target/debug/starship-apptemplate \
+        --service maps ./target/debug/starship-maps \
+        --service music ./target/debug/starship-music
     # We don't background this, so the script waits here
 }
 

@@ -21,6 +21,8 @@ anyhow = "1.0"
 *   **System Daemon**: The central authority that manages state, permissions, and audio focus.
 *   **App ID**: A unique string identifier for your app (e.g., `com.starship.music`).
 
+**Note:** This SDK also re-exports types from `starship-common` (e.g., `VehicleData`, `Rect`, `constants`), so you don't need to import that crate separately.
+
 ## Quick Start
 
 ### 1. Initialize the App
@@ -47,10 +49,8 @@ async fn main() -> anyhow::Result<()> {
 
 If your app plays audio (music, radio, books), use the `MediaController` to register with the system. This allows the Status Bar and Quick Settings to display your track info and control playback.
 
-#### Register and Update State
-
 ```rust
-use starship_protocol::media::{MediaMetadata, PlaybackState, PlaybackStatus, MediaActionType};
+use starship_sdk::media::{MediaMetadata, PlaybackState, PlaybackStatus, MediaActionType};
 
 // Get the controller
 let media = app.media_controller().await?;
@@ -59,21 +59,14 @@ let media = app.media_controller().await?;
 let meta = MediaMetadata {
     title: "Bohemian Rhapsody".to_string(),
     artist: "Queen".to_string(),
-    album: "A Night at the Opera".to_string(),
-    art_url: "file:///tmp/cover.jpg".to_string(),
+    ..Default::default()
 };
 
 // Define state
 let state = PlaybackState {
     status: PlaybackStatus::Playing,
-    position_ms: 45000, // 45 seconds in
-    duration_ms: 354000,
-    playback_rate: 1.0,
-    supported_actions: vec![
-        MediaActionType::PlayPause,
-        MediaActionType::Next,
-        MediaActionType::Previous
-    ],
+    supported_actions: vec![MediaActionType::PlayPause],
+    ..Default::default()
 };
 
 // Push to system
@@ -82,41 +75,30 @@ media.update_state(state, meta).await?;
 
 #### Handle Remote Commands
 
-The system (e.g., steering wheel buttons, status bar) sends commands back to your app.
-
 ```rust
-use starship_protocol::media::MediaCommandType;
+use starship_sdk::media::MediaCommandType;
 
 let mut rx = media.subscribe_commands();
 
 tokio::spawn(async move {
     while let Ok(command) = rx.recv().await {
         match command.cmd {
-            MediaCommandType::PlayPause => {
-                println!("Toggle playback!");
-                // Toggle your internal player...
-                // Then call media.update_state(...)
-            }
-            MediaCommandType::Next => {
-                println!("Skip track!");
-            }
-            MediaCommandType::Seek => {
-                println!("Seek to {} ms", command.seek_position_ms);
-            }
+            MediaCommandType::PlayPause => println!("Toggle playback!"),
             _ => {}
         }
     }
 });
 ```
 
-## Configuration (Coming Soon)
+### 3. Theming & System Colors
 
-The SDK will support typed access to the persistent configuration store managed by `starship-systemd`.
+Access the system-wide color scheme to ensure your app matches the environment.
 
 ```rust
-// Future API Preview
-// let config = app.config();
-// let theme: String = config.get("theme").await?;
+let theme_ctrl = app.theme_controller();
+let colors = theme_ctrl.current_colors().await?;
+
+println!("Background: {:x}, Text: {:x}", colors.background, colors.text);
 ```
 
 ## Examples

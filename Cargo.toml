@@ -11,6 +11,8 @@ members = [
     "crates/starship-quicksettings",
     "crates/starship-systemd",
     "crates/starship-sdk",
+    "crates/system-apps/starship-maps",
+    "crates/system-apps/starship-music",
 ]
 
 [workspace.package]
