@@ -1,26 +1,30 @@
-.PHONY: all full dev app build check clean
+.PHONY: all cluster protostar infotainment both headless containers build check clean
 
-all: full
+all: cluster
 
-# Start the full environment
-full:
-	./scripts/start-starship.sh full
+cluster:
+	./scripts/start-starship.sh cluster
 
-# Start only the daemons (for development)
-dev:
-	./scripts/start-starship.sh dev
+protostar:
+	./scripts/start-starship.sh cluster --protostar
 
-# Run the app template (requires daemons running)
-app:
-	./scripts/start-starship.sh app
+infotainment:
+	./scripts/start-starship.sh infotainment
 
-# Build everything
+both:
+	./scripts/start-starship.sh both
+
+headless:
+	./scripts/start-starship.sh --headless
+
+containers:
+	docker compose up --build --wait
+
 build:
-	cargo build
+	cargo build --locked
 
-# Check everything
 check:
-	cargo check
+	cargo check --locked --workspace
 
 clean:
 	cargo clean

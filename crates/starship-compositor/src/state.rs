@@ -8,13 +8,12 @@ use smithay::{
     reexports::{
         calloop::LoopSignal,
         wayland_server::{
-            backend::{ClientData, ClientId, DisconnectReason},
+            backend::{ClientData, ClientId, DisconnectReason, ObjectId},
             protocol::wl_surface::WlSurface,
             Client, DisplayHandle, Resource,
         },
     },
-    utils::{Clock, Monotonic, Point, Size},
-    wayland::seat::WaylandFocus,
+    utils::{Clock, Logical, Monotonic, Rectangle},
     wayland::{
         buffer::BufferHandler,
         compositor::{CompositorClientState, CompositorHandler, CompositorState},
@@ -32,23 +31,12 @@ use smithay::{
         shm::{ShmHandler, ShmState},
     },
 };
+use starship_common::launch::AppletRole;
 use std::{collections::HashMap, sync::LazyLock};
 use tracing::{debug, info};
 
-// Lazy-initialized default compositor client state
 static DEFAULT_CLIENT_STATE: LazyLock<CompositorClientState> =
     LazyLock::new(CompositorClientState::default);
-
-/// Window layout slot assignment
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WindowSlot {
-    /// Top status bar
-    StatusBar,
-    /// Bottom quick settings bar
-    QuickSettings,
-    /// Main content area (fills remaining space)
-    MainContent,
-}
 
 /// Main compositor state struct
 pub struct Starship {
@@ -67,24 +55,22 @@ pub struct Starship {
     pub seat_state: SeatState<Self>,
     pub data_device_state: DataDeviceState,
 
-    /// Per-client compositor state
-    pub client_state: HashMap<ClientId, CompositorClientState>,
-
     /// The seat (input devices)
     pub seat: Seat<Self>,
     /// Window management space
     pub space: Space<Window>,
     /// The output
     pub output: Option<Output>,
-    /// Index for the next window slot
-    pub next_window_slot: usize,
-    /// Mapped windows with their slots for layout recalculation
-    /// Key is the surface's object id as a string for uniqueness
-    pub window_slots: HashMap<String, WindowSlot>,
+    pub window_roles: HashMap<ObjectId, AppletRole>,
+    has_quick_settings: bool,
 }
 
 impl Starship {
-    pub fn new(display_handle: DisplayHandle, loop_signal: LoopSignal) -> Self {
+    pub fn new(
+        display_handle: DisplayHandle,
+        loop_signal: LoopSignal,
+        has_quick_settings: bool,
+    ) -> Self {
         let clock = Clock::new();
 
         // Initialize Wayland globals
@@ -114,12 +100,11 @@ impl Starship {
             shm_state,
             seat_state,
             data_device_state,
-            client_state: HashMap::new(),
             seat,
             space,
             output: None,
-            next_window_slot: 0,
-            window_slots: HashMap::new(),
+            window_roles: HashMap::new(),
+            has_quick_settings,
         }
     }
 
@@ -128,115 +113,41 @@ impl Starship {
         self.output = Some(output);
     }
 
-    /// Calculate the position for a window based on its slot and actual height
-    pub fn calculate_window_position(
-        &self,
-        slot: WindowSlot,
-        window_height: i32,
-    ) -> Point<i32, smithay::utils::Logical> {
-        let (_screen_w, screen_h) = if let Some(output) = &self.output {
-            if let Some(mode) = output.current_mode() {
-                (mode.size.w, mode.size.h)
-            } else {
-                (1280, 800)
-            }
+    pub fn role_geometry(&self, role: AppletRole) -> Rectangle<i32, Logical> {
+        let (width, height) = self
+            .output
+            .as_ref()
+            .and_then(Output::current_mode)
+            .map_or((1280, 800), |mode| (mode.size.w, mode.size.h));
+        let status = 80.min(height / 4);
+        let settings = if self.has_quick_settings {
+            240.min(height / 3)
         } else {
-            (1280, 800)
+            0
         };
-
-        // Layout constants (must match new_toplevel)
-        let status_bar_height = 80;
-
-        match slot {
-            WindowSlot::StatusBar => {
-                // Status bar at top
-                Point::from((0, 0))
-            }
-            WindowSlot::QuickSettings => {
-                // QuickSettings at bottom
-                Point::from((0, screen_h - window_height))
-            }
-            WindowSlot::MainContent => {
-                // Main content below status bar
-                Point::from((0, status_bar_height))
-            }
-        }
+        let (y, height) = match role {
+            AppletRole::StatusBar => (0, status),
+            AppletRole::QuickSettings => (height - settings, settings),
+            AppletRole::MainContent => (status, height - status - settings),
+        };
+        Rectangle::new((0, y).into(), (width, height).into())
     }
 
-    /// Get the height of a mapped window by its slot
-    pub fn get_mapped_window_height(&self, target_slot: WindowSlot) -> i32 {
-        for window in self.space.elements() {
-            if let Some(wl_surf) = window.wl_surface() {
-                let surface_key = format!("{:?}", wl_surf.id());
-                if let Some(&slot) = self.window_slots.get(&surface_key) {
-                    if slot == target_slot {
-                        return window.geometry().size.h;
-                    }
-                }
-            }
-        }
-        0
-    }
-
-    /// Reconfigure main content window to fill space between bars
-    fn reconfigure_main_content(&mut self) {
-        let (screen_w, screen_h) = if let Some(output) = &self.output {
-            if let Some(mode) = output.current_mode() {
-                (mode.size.w, mode.size.h)
-            } else {
-                return;
-            }
-        } else {
-            return;
-        };
-
-        // Layout constants (must match new_toplevel)
-        let status_bar_height = 80;
-        let quick_settings_height = 240;
-
-        let top = status_bar_height;
-        let bottom = quick_settings_height;
-        let main_height = (screen_h - top - bottom).max(100);
-        let main_width = screen_w;
-
-        // Collect windows to reconfigure (to avoid borrow conflict)
-        let windows_to_update: Vec<_> = self
-            .space
-            .elements()
-            .filter_map(|window| {
-                let wl_surf = window.wl_surface()?;
-                let surface_key = format!("{:?}", wl_surf.id());
-                let &slot = self.window_slots.get(&surface_key)?;
-                if slot == WindowSlot::MainContent {
-                    Some(window.clone())
-                } else {
-                    None
-                }
-            })
-            .collect();
-
-        // Now reconfigure and reposition
-        for window in windows_to_update {
-            if let Some(toplevel) = window.toplevel() {
-                toplevel.with_pending_state(|state| {
-                    state.size = Some(Size::from((main_width, main_height)));
-                });
-                toplevel.send_configure();
-
-                // Also update the window position
-                let new_pos = Point::from((0, top));
-                self.space.map_element(window, new_pos, false);
-
-                debug!(
-                    "Reconfigured mapped main content: {}x{} at y={}",
-                    main_width, main_height, top
-                );
+    pub fn layout_windows(&mut self) {
+        let windows: Vec<_> = self.space.elements().cloned().collect();
+        for window in windows {
+            let Some(toplevel) = window.toplevel() else {
+                continue;
+            };
+            if let Some(&role) = self.window_roles.get(&toplevel.wl_surface().id()) {
+                let geometry = self.role_geometry(role);
+                toplevel.with_pending_state(|state| state.size = Some(geometry.size));
+                toplevel.send_pending_configure();
+                self.space.map_element(window, geometry.loc, false);
             }
         }
     }
 }
-
-// Implement required Smithay handlers
 
 impl CompositorHandler for Starship {
     fn compositor_state(&mut self) -> &mut CompositorState {
@@ -244,88 +155,21 @@ impl CompositorHandler for Starship {
     }
 
     fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
-        if let Some(state) = self.client_state.get(&client.id()) {
-            // This is a workaround - in practice we need to store state differently
-            // For now, return a reference that outlives the call
-            unsafe { &*(state as *const CompositorClientState) }
-        } else {
-            &DEFAULT_CLIENT_STATE
-        }
+        client
+            .get_data::<ClientState>()
+            .map_or(&DEFAULT_CLIENT_STATE, |state| &state.compositor_state)
     }
 
     fn commit(&mut self, surface: &WlSurface) {
-        use smithay::wayland::compositor;
-
-        debug!("Commit received for surface {:?}", surface.id());
-
-        // CRITICAL: Update renderer surface state for buffer handling
-        // This enables WaylandSurfaceRenderElement to create render elements
         on_commit_buffer_handler::<Self>(surface);
-
-        // Check if the surface has a buffer attached
-        let has_buffer = compositor::with_states(surface, |states| {
-            states
-                .cached_state
-                .get::<compositor::SurfaceAttributes>()
-                .current()
-                .buffer
-                .is_some()
-        });
-        debug!("Surface {:?} has_buffer: {}", surface.id(), has_buffer);
-
-        // Find the window for this surface and update it
-        let window_info: Option<(Window, WindowSlot, bool)> =
-            self.space.elements().find_map(|window| {
-                let wl_surf = window.wl_surface()?;
-                if &*wl_surf == surface {
-                    let surface_key = format!("{:?}", wl_surf.id());
-                    let slot = self.window_slots.get(&surface_key).copied();
-                    Some((
-                        window.clone(),
-                        slot.unwrap_or(WindowSlot::MainContent),
-                        has_buffer,
-                    ))
-                } else {
-                    None
-                }
-            });
-
-        if let Some((window, slot, has_buf)) = window_info {
-            window.on_commit();
-
-            // If this is a first commit with a buffer, reposition based on actual geometry
-            if has_buf {
-                let geometry = window.geometry();
-                info!(
-                    "Window commit with buffer: slot={:?}, geometry={}x{} at ({},{})",
-                    slot, geometry.size.w, geometry.size.h, geometry.loc.x, geometry.loc.y
-                );
-
-                // Calculate correct position based on actual geometry
-                let new_pos = self.calculate_window_position(slot, geometry.size.h);
-                let current_pos = self.space.element_location(&window);
-
-                // Reposition if needed
-                if current_pos != Some(new_pos) {
-                    self.space.map_element(window.clone(), new_pos, false);
-                    debug!(
-                        slot = ?slot,
-                        x = new_pos.x,
-                        y = new_pos.y,
-                        h = geometry.size.h,
-                        "Window repositioned with actual geometry"
-                    );
-
-                    // After repositioning a bar, reconfigure main content
-                    if slot == WindowSlot::StatusBar || slot == WindowSlot::QuickSettings {
-                        self.reconfigure_main_content();
-                    }
-                }
+        for window in self.space.elements() {
+            if window
+                .toplevel()
+                .is_some_and(|toplevel| toplevel.wl_surface() == surface)
+            {
+                window.on_commit();
+                break;
             }
-
-            debug!("Surface committed for mapped window");
-        } else {
-            debug!("Commit for unmapped surface (possibly subsurface or cursor)");
         }
     }
 }
@@ -384,97 +228,34 @@ impl XdgShellHandler for Starship {
     }
 
     fn new_toplevel(&mut self, surface: ToplevelSurface) {
-        info!(
-            "New toplevel window created - slot {}",
-            self.next_window_slot
-        );
-        debug!("Toplevel surface: {:?}", surface.wl_surface().id());
-
-        // Get screen size from output
-        let (w, h) = if let Some(output) = &self.output {
-            if let Some(mode) = output.current_mode() {
-                (mode.size.w, mode.size.h)
-            } else {
-                (1280_i32, 800_i32)
-            }
-        } else {
-            (1280_i32, 800_i32)
+        let Some(role) = surface
+            .wl_surface()
+            .client()
+            .and_then(|client| client.get_data::<ClientState>().map(|data| data.role))
+        else {
+            return;
         };
-
-        // Assign slot based on spawn order:
-        // 0: Status Bar (Top)
-        // 1: QuickSettings (Bottom)
-        // 2+: Main App (Middle - fills rest)
-        let slot = match self.next_window_slot {
-            0 => WindowSlot::StatusBar,
-            1 => WindowSlot::QuickSettings,
-            _ => WindowSlot::MainContent,
-        };
-        self.next_window_slot += 1;
-
-        // Calculate initial position and size based on slot
-        // Layout constants
-        let status_bar_height = 80;
-        let quick_settings_height = 240; // 3x the status bar
-
-        let (pos, size) = match slot {
-            WindowSlot::StatusBar => {
-                // Top bar
-                ((0, 0), (w, status_bar_height))
-            }
-            WindowSlot::QuickSettings => {
-                // Bottom bar
-                ((0, h - quick_settings_height), (w, quick_settings_height))
-            }
-            WindowSlot::MainContent => {
-                // Main content between bars
-                let top = status_bar_height;
-                let bottom = quick_settings_height;
-                let main_h = (h - top - bottom).max(100);
-                ((0, top), (w, main_h))
-            }
-        };
-
-        surface.with_pending_state(|state| {
-            state.size = Some(Size::from(size));
-        });
-
-        info!(
-            "Sending configure: size={}x{}, pos=({},{}), slot={:?}",
-            size.0, size.1, pos.0, pos.1, slot
-        );
+        let geometry = self.role_geometry(role);
+        surface.with_pending_state(|state| state.size = Some(geometry.size));
         surface.send_configure();
-
-        // Create window and map immediately (like Anvil does)
-        let window = Window::new_wayland_window(surface.clone());
-
-        // Store slot for this window using full object id string for uniqueness
-        let surface_key = format!("{:?}", surface.wl_surface().id());
-        self.window_slots.insert(surface_key, slot);
-
-        // Map the window
-        self.space.map_element(window, pos, false);
-
-        info!(slot = ?slot, x = pos.0, y = pos.1, w = size.0, h = size.1, "Window mapped");
+        self.window_roles.insert(surface.wl_surface().id(), role);
+        self.space
+            .map_element(Window::new_wayland_window(surface), geometry.loc, false);
+        debug!(?role, ?geometry, "Mapped applet to its assigned zone");
     }
 
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
-        info!("Toplevel destroyed");
-
-        // Find and remove window
-        let to_remove: Option<Window> = self
+        self.window_roles.remove(&surface.wl_surface().id());
+        let window = self
             .space
             .elements()
-            .find(|w| {
-                if let Some(wl_surf) = w.wl_surface() {
-                    &*wl_surf == surface.wl_surface()
-                } else {
-                    false
-                }
+            .find(|window| {
+                window
+                    .toplevel()
+                    .is_some_and(|t| t.wl_surface() == surface.wl_surface())
             })
             .cloned();
-
-        if let Some(window) = to_remove {
+        if let Some(window) = window {
             self.space.unmap_elem(&window);
         }
     }
@@ -548,8 +329,8 @@ delegate_xdg_decoration!(Starship);
 delegate_output!(Starship);
 
 /// Per-client state
-#[derive(Default)]
 pub struct ClientState {
+    pub role: AppletRole,
     pub compositor_state: CompositorClientState,
 }
 

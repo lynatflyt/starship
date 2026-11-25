@@ -1,143 +1,227 @@
-use anyhow::Result;
-use slint::ComponentHandle;
-use std::time::Duration;
-use tracing::{debug, error, info, warn};
-use tracing_subscriber::{fmt, prelude::*, EnvFilter};
+use starship_protocol::{
+    protostar::{Reading, WriteMode},
+    vehicle_ipc::{checked_length, decode, encode, Request, Response, State, LOCAL_SOCKET},
+    vehicle_signals::{ChassisSignal, EngineSignal, SecuritySignal, VehicleSignal, VehicleValue},
+};
+use std::{
+    env,
+    io::{self, Read, Write},
+    os::unix::net::UnixStream,
+    path::{Path, PathBuf},
+    thread,
+    time::Duration,
+};
 
-slint::include_modules!();
+const FEED_TIMEOUT: Duration = Duration::from_secs(3);
+const RETRY_INTERVAL: Duration = Duration::from_millis(250);
 
-fn main() -> Result<()> {
-    // Initialize logging
-    tracing_subscriber::registry()
-        .with(fmt::layer())
-        .with(EnvFilter::from_default_env().add_directive("starship=debug".parse()?))
-        .init();
+slint::slint! {
+    import { VerticalBox } from "std-widgets.slint";
 
-    info!("Starting Starship Shell");
+    export component Cluster inherits Window {
+        in property <string> feed-status: "Waiting for vehicled";
+        in property <string> adapter: "Adapter disconnected";
+        in property <string> details;
+        in property <string> capabilities;
+        in property <string> speed: "—";
+        in property <string> door: "Door status unavailable";
+        in property <bool> door-open;
+        in property <string> rpm: "Engine speed unavailable";
+        in property <string> driver-lock: "Driver lock unavailable";
 
-    // Log the Wayland display we're connecting to
-    if let Ok(wayland_display) = std::env::var("WAYLAND_DISPLAY") {
-        info!("Connecting to Wayland display: {}", wayland_display);
-    } else {
-        warn!("WAYLAND_DISPLAY not set!");
+        title: "Cluster";
+        no-frame: true;
+        background: #111922;
+        preferred-width: 800px;
+        preferred-height: 420px;
+
+        VerticalBox {
+            padding: 24px;
+            spacing: 12px;
+            alignment: center;
+
+            Text { text: root.feed-status; color: #a8b7c6; font-size: 15px; horizontal-alignment: center; }
+            Text { text: root.adapter; color: #e7edf4; font-size: 26px; horizontal-alignment: center; }
+            Text { text: root.details; color: #a8b7c6; font-size: 15px; horizontal-alignment: center; }
+            Text { text: root.capabilities; color: #a8b7c6; font-size: 15px; horizontal-alignment: center; wrap: word-wrap; }
+            Text { text: root.speed; color: #e7edf4; font-size: 56px; horizontal-alignment: center; }
+            Text { text: root.door; color: root.door-open ? #ffb86e : #e7edf4; font-size: 23px; horizontal-alignment: center; }
+            Text { text: root.rpm; color: #e7edf4; font-size: 23px; horizontal-alignment: center; }
+            Text { text: root.driver-lock; color: #e7edf4; font-size: 23px; horizontal-alignment: center; }
+        }
     }
+}
 
-    // Create the main window
-    info!("Creating main window...");
-    let window = match MainWindow::new() {
-        Ok(w) => {
-            info!("Main window created successfully");
-            w
-        }
-        Err(e) => {
-            error!("Failed to create main window: {:?}", e);
-            return Err(e.into());
-        }
+fn render_snapshot(window: &Cluster, snapshot: Option<State>) {
+    let status = match &snapshot {
+        None => "Disconnected from vehicled",
+        Some(state) if !state.cluster_connected => "Vehicle feed unavailable",
+        Some(state) if state.source_ready => "Vehicle source ready",
+        Some(_) => "Vehicle source unavailable",
     };
+    window.set_feed_status(status.into());
+    let snapshot = snapshot.unwrap_or_default();
 
-    // Check for background color argument
-    let args: Vec<String> = std::env::args().collect();
-    if let Some(pos) = args.iter().position(|arg| arg == "--bg-color") {
-        if let Some(color_str) = args.get(pos + 1) {
-            let hex = color_str.trim_start_matches('#');
-            if let Ok(color_val) = u32::from_str_radix(hex, 16) {
-                // Slint Color::from_argb_encoded expects ARGB
-                // If it's 6 digits (RRGGBB), add alpha FF
-                let argb = if hex.len() <= 6 {
-                    0xFF000000 | color_val
-                } else {
-                    color_val
-                };
-                window.set_custom_background(slint::Color::from_argb_encoded(argb));
-                window.set_use_custom_bg(true);
-            }
-        }
+    if let Some(manifest) = &snapshot.adapter {
+        window.set_adapter(manifest.adapter.name.as_str().into());
+        let mode = match manifest.write_mode {
+            WriteMode::ListenOnly => "Listen-only",
+            WriteMode::Enabled => "Adapter reports write support",
+        };
+        window.set_details(
+            format!(
+                "ProtoStar {} · {} · firmware {} · {mode}",
+                manifest.protocol_version,
+                manifest.adapter.profile,
+                manifest.adapter.firmware_version,
+            )
+            .into(),
+        );
+    } else {
+        window.set_adapter(if snapshot.adapter_connected {
+            "Adapter connected".into()
+        } else {
+            "Adapter disconnected".into()
+        });
+        window.set_details("".into());
     }
-
-    // Set initial values
-    window.set_speed(0.0);
-    window.set_rpm(800.0);
-    window.set_fuel_level(75.0);
-    window.set_coolant_temp(85.0);
-    window.set_battery_voltage(12.6);
-    update_time(&window);
-
-    // Clone handle for the timer
-    let window_weak = window.as_weak();
-
-    // Simulated vehicle data update timer
-    // In production, this would connect to D-Bus
-    let timer = slint::Timer::default();
-    timer.start(
-        slint::TimerMode::Repeated,
-        Duration::from_millis(100),
-        move || {
-            if let Some(window) = window_weak.upgrade() {
-                simulate_vehicle_data(&window);
-                update_time(&window);
-            }
-        },
+    window.set_capabilities(
+        snapshot
+            .signals
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(" · ")
+            .into(),
     );
 
-    info!("Shell UI initialized, running event loop");
+    let speed = match snapshot.reading(VehicleSignal::Chassis(ChassisSignal::Speed)) {
+        Some(Reading::Current(VehicleValue::SpeedKmh(speed))) => Some(format!("{speed:.2} km/h")),
+        Some(Reading::Stale) => Some("Speed stale".into()),
+        _ => None,
+    };
+    window.set_speed(speed.as_deref().unwrap_or("—").into());
 
-    // Run the Slint event loop
-    debug!("Calling window.run()...");
-    match window.run() {
-        Ok(()) => info!("Shell shutdown complete"),
-        Err(e) => {
-            error!("Shell event loop error: {:?}", e);
-            return Err(e.into());
+    let door = match snapshot.reading(VehicleSignal::Security(SecuritySignal::DriverDoorAjar)) {
+        Some(Reading::Current(VehicleValue::DriverDoorAjar(ajar))) => Some(ajar),
+        _ => None,
+    };
+    window.set_door_open(door == Some(true));
+    window.set_door(
+        match door {
+            Some(true) => "Driver door open",
+            Some(false) => "Driver door closed",
+            None => "Door status unavailable",
+        }
+        .into(),
+    );
+
+    let rpm = match snapshot.reading(VehicleSignal::Engine(EngineSignal::Rpm)) {
+        Some(Reading::Current(VehicleValue::EngineRpm(rpm))) => Some(format!("{rpm} rpm")),
+        Some(Reading::Stale) => Some("Engine speed stale".into()),
+        _ => None,
+    };
+    window.set_rpm(rpm.as_deref().unwrap_or("Engine speed unavailable").into());
+
+    let locked = match snapshot.reading(VehicleSignal::Security(SecuritySignal::DriverDoorLocked)) {
+        Some(Reading::Current(VehicleValue::DriverDoorLocked(locked))) => Some(locked),
+        _ => None,
+    };
+    window.set_driver_lock(
+        match locked {
+            Some(true) => "Driver door locked",
+            Some(false) => "Driver door unlocked",
+            None => "Driver lock unavailable",
+        }
+        .into(),
+    );
+}
+
+fn subscribe(path: &Path, mut on_state: impl FnMut(State) -> io::Result<()>) -> io::Result<()> {
+    let mut stream = UnixStream::connect(path)?;
+    stream.set_read_timeout(Some(FEED_TIMEOUT))?;
+    stream.set_write_timeout(Some(Duration::from_secs(1)))?;
+    stream.write_all(&encode(&Request::Subscribe)?)?;
+    let mut has_snapshot = false;
+    loop {
+        let mut length = [0; 4];
+        stream.read_exact(&mut length)?;
+        let mut payload = vec![0; checked_length(u32::from_be_bytes(length))?];
+        stream.read_exact(&mut payload)?;
+        match decode::<Response>(&payload)? {
+            Response::State { state } => {
+                on_state(state)?;
+                has_snapshot = true;
+            }
+            Response::Heartbeat if has_snapshot => {}
+            Response::Denied => return Err(io::ErrorKind::PermissionDenied.into()),
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "unexpected vehicle response",
+                ))
+            }
         }
     }
+}
+
+fn follow_vehicle(path: &Path, window: slint::Weak<Cluster>, trace: bool) {
+    let publish = |snapshot| {
+        window.upgrade_in_event_loop(move |window| {
+            render_snapshot(&window, snapshot);
+            if trace {
+                eprintln!(
+                    "Cluster vehicle UI: {} | {} | {} | {} | {} | {} | {}",
+                    window.get_adapter(),
+                    window.get_details(),
+                    window.get_speed(),
+                    window.get_door(),
+                    window.get_feed_status(),
+                    window.get_rpm(),
+                    window.get_driver_lock(),
+                );
+            }
+        })
+    };
+
+    let mut disconnected = false;
+    loop {
+        let result = subscribe(path, |snapshot| {
+            disconnected = false;
+            publish(Some(snapshot)).map_err(io::Error::other)
+        });
+        if !disconnected {
+            if let Err(error) = result {
+                if trace {
+                    eprintln!(
+                        "Cluster vehicle subscription at {} ended: {error}",
+                        path.display()
+                    );
+                }
+            }
+            if publish(None).is_err() {
+                return;
+            }
+            disconnected = true;
+        }
+        thread::sleep(RETRY_INTERVAL);
+    }
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let window = Cluster::new()?;
+    let socket = env::var_os("STARSHIP_VEHICLE_LOCAL_SOCKET")
+        .map(PathBuf::from)
+        .or_else(|| {
+            env::var_os("XDG_RUNTIME_DIR").map(|runtime| PathBuf::from(runtime).join(LOCAL_SOCKET))
+        });
+    if let Some(path) = socket {
+        let weak = window.as_weak();
+        let trace = env::var_os("STARSHIP_TRACE_VEHICLE_UI").is_some();
+        thread::spawn(move || follow_vehicle(&path, weak, trace));
+    } else {
+        window.set_feed_status("Vehicled socket unavailable".into());
+    }
+    window.run()?;
     Ok(())
-}
-
-/// Simulate vehicle data changes for demo purposes
-fn simulate_vehicle_data(window: &MainWindow) {
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static TICK: AtomicU64 = AtomicU64::new(0);
-    let tick = TICK.fetch_add(1, Ordering::Relaxed);
-
-    // Simulate speed changes (oscillating between 0-120 km/h)
-    let t = tick as f64 * 0.05;
-    let speed = 60.0 + 50.0 * (t * 0.3).sin() + 10.0 * (t * 1.7).sin();
-    let speed = speed.max(0.0).min(180.0);
-
-    // RPM correlates with speed (roughly)
-    let rpm = 800.0 + speed * 40.0 + 500.0 * (t * 0.5).sin();
-    let rpm = rpm.max(800.0).min(7000.0);
-
-    // Fuel slowly decreases
-    let fuel = 75.0 - (tick as f64 * 0.001) % 60.0;
-
-    // Coolant temp slowly increases then stabilizes
-    let coolant = 85.0 + 10.0 * (1.0 - (-(tick as f64) * 0.01).exp()) + 2.0 * (t * 0.1).sin();
-
-    // Battery voltage slight variation
-    let battery = 12.6 + 0.3 * (t * 0.2).sin();
-
-    window.set_speed(speed as f32);
-    window.set_rpm(rpm as f32);
-    window.set_fuel_level(fuel as f32);
-    window.set_coolant_temp(coolant as f32);
-    window.set_battery_voltage(battery as f32);
-}
-
-/// Update the time display
-fn update_time(window: &MainWindow) {
-    use std::time::SystemTime;
-
-    let now = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
-
-    // Calculate hours and minutes (UTC, add offset for local time if needed)
-    let hours = (now / 3600) % 24;
-    let minutes = (now / 60) % 60;
-
-    let time_str = format!("{:02}:{:02}", hours, minutes);
-    window.set_current_time(time_str.into());
 }

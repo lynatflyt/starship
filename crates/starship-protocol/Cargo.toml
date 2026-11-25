@@ -4,6 +4,5 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-zbus.workspace = true
 serde.workspace = true
-starship-common.workspace = true
+serde_json.workspace = true

@@ -1,0 +1,29 @@
+FROM rust:1.100.0-trixie AS build
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    pkg-config libwayland-dev libxkbcommon-dev \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+RUN cargo build --locked --release --workspace
+
+FROM debian:trixie-slim AS runtime
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    weston libegl1 libgl1-mesa-dri libxkbcommon0 fonts-dejavu-core \
+    && rm -rf /var/lib/apt/lists/* \
+    && install -d -m 0711 /run/starship \
+    && install -d -m 0700 -o 10002 /run/starship-vehicle
+ENV STARSHIP_RUNTIME_DIR=/run/starship STARSHIP_ISOLATE_USERS=1 HOME=/tmp
+COPY --from=build /src/target/release/starship-supervisor /src/target/release/starship-compositor /src/target/release/starship-placeholder /src/target/release/starship-vehicled /usr/local/bin/
+USER 0:0
+ENTRYPOINT ["/usr/local/bin/starship-supervisor"]
+HEALTHCHECK --interval=2s --timeout=1s --start-period=25s --retries=3 CMD test -f /run/starship/ready
+
+FROM runtime AS cluster
+COPY --from=build /src/target/release/starship-shell /usr/local/bin/
+COPY config/cluster-vehicle-policy.json /etc/starship/vehicle-policy.json
+ENV STARSHIP_VEHICLE_POLICY=/etc/starship/vehicle-policy.json
+CMD ["cluster", "--headless"]
+
+FROM runtime AS infotainment
+CMD ["infotainment", "--headless"]

@@ -1,7 +1,3 @@
-pub mod media;
-pub mod system;
-pub mod vehicle;
-
-pub use media::*;
-pub use system::*;
-pub use vehicle::*;
+pub mod protostar;
+pub mod vehicle_ipc;
+pub mod vehicle_signals;

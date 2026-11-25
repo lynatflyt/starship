@@ -5,14 +5,9 @@ members = [
     "crates/starship-protocol",
     "crates/starship-compositor",
     "crates/starship-shell",
+    "crates/starship-supervisor",
+    "crates/starship-placeholder",
     "crates/starship-vehicled",
-    "crates/starship-statusbar",
-    "crates/starship-apptemplate",
-    "crates/starship-quicksettings",
-    "crates/starship-systemd",
-    "crates/starship-sdk",
-    "crates/system-apps/starship-maps",
-    "crates/system-apps/starship-music",
 ]
 
 [workspace.package]
@@ -23,35 +18,22 @@ license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
 # Error handling and utilities
-thiserror = "2.0"
 anyhow = "1.0"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
-# Serialization and configuration
+# Serialization
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-toml = "0.8"
 
 # Async runtime
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync"] }
 
-# D-Bus IPC
-zbus = { version = "5", features = ["tokio"] }
-
 # Smithay compositor ecosystem
 smithay = { version = "0.7", default-features = false }
-calloop = { version = "0.14", features = ["executor"] }
-wayland-server = "0.31"
 
-# Graphics/windowing (for nested mode) - note: smithay manages winit internally
-winit = { version = "0.30", default-features = false, features = ["wayland", "x11"] }
-
-# Slint UI framework with femtovg renderer, accessibility disabled to avoid zbus/Tokio conflicts
-slint = { version = "1.9", default-features = false, features = ["std", "backend-winit", "renderer-femtovg", "compat-1-2"] }
-
-# Random number generation (for mock data)
-rand = "0.8"
+# The nested compositor accepts shared-memory buffers from Wayland applets.
+slint = { version = "1.9", default-features = false, features = ["std", "backend-winit-wayland", "renderer-software", "compat-1-2"] }
 
 # Internal crates
 starship-common = { path = "crates/starship-common" }

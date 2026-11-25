@@ -5,14 +5,4 @@ edition.workspace = true
 
 [dependencies]
 slint.workspace = true
-tokio.workspace = true
-zbus.workspace = true
-tracing.workspace = true
-tracing-subscriber.workspace = true
-anyhow.workspace = true
-
-starship-common.workspace = true
 starship-protocol.workspace = true
-
-[build-dependencies]
-slint-build = "1.9"

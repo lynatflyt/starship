@@ -25,10 +25,15 @@ target/
 *.md
 **/*.md
 
-# EXCEPT for files named README.md (case-insensitive)
+# Track READMEs and the root ProtoStar specification
+!/ProtoStar.MD
 !README.md
 !readme.md
 !README.MD
 !**/README.md
 !**/readme.md
 !**/README.MD
+
+# Host-side ProtoStar simulator state
+/.protostar/
+/scripts/__pycache__/

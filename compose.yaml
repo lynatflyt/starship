@@ -1,0 +1,25 @@
+x-machine: &machine
+  platform: ${STARSHIP_PLATFORM:-linux/amd64}
+  network_mode: none
+  read_only: true
+  init: true
+  restart: "on-failure:3"
+  cap_drop: [ALL]
+  cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, KILL, SETGID, SETUID]
+  security_opt: [no-new-privileges:true]
+  tmpfs:
+    - /run/starship:mode=0711,uid=0,gid=0
+    - /tmp:mode=1777
+
+services:
+  cluster:
+    <<: *machine
+    build:
+      context: .
+      target: cluster
+
+  infotainment:
+    <<: *machine
+    build:
+      context: .
+      target: infotainment

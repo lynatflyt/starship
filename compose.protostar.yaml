@@ -1,0 +1,13 @@
+services:
+  cluster:
+    environment:
+      STARSHIP_PROTOSTAR_DEVICE: /run/starship-vehicle/adapter
+      STARSHIP_TRACE_VEHICLE_UI: "${STARSHIP_TRACE_VEHICLE_UI:-1}"
+    device_cgroup_rules:
+      - "c ${PROTOSTAR_DEVICE_MAJOR:-136}:* rw"
+    volumes:
+      - type: bind
+        source: ${PROTOSTAR_TTY:-./.protostar/device/adapter.tty}
+        target: /run/starship-vehicle/adapter
+        bind:
+          create_host_path: false

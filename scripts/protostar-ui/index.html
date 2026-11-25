@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#101515">
+  <title>ProtoStar Bench</title>
+  <link rel="stylesheet" href="/bench.css">
+  <script src="/bench.js" defer></script>
+</head>
+<body>
+  <main>
+    <header class="top">
+      <div class="brand">
+        <div class="mark" aria-hidden="true">✳</div>
+        <div><h1>ProtoStar Bench</h1><p>Serial adapter visualizer</p></div>
+      </div>
+      <div class="chips">
+        <span class="chip version">PROTOSTAR 1.0</span>
+        <span id="session" class="chip" data-tone="quiet">Waiting for vehicled</span>
+        <span id="source" class="chip" data-tone="quiet">Source unavailable</span>
+      </div>
+    </header>
+
+    <div id="feed-error" class="notice" hidden></div>
+
+    <section class="cluster" aria-labelledby="cluster-title">
+      <div class="section-head">
+        <div><h2 id="cluster-title">Cluster readings</h2><p id="receiver">Waiting for the vehicle receiver</p></div>
+        <span id="adapter" class="adapter">Waiting for manifest</span>
+      </div>
+      <div class="meters">
+        <article class="meter">
+          <div class="meter-head"><h3>Vehicle speed</h3><span id="speed-status" class="badge">Unavailable</span></div>
+          <div class="reading"><span id="speed-value">—</span> <small>km/h</small></div>
+          <code>vehicle.speed</code>
+        </article>
+        <article class="meter">
+          <div class="meter-head"><h3>Driver door</h3><span id="door-status" class="badge">Unavailable</span></div>
+          <div class="reading door" id="door-value">—</div>
+          <code>doors.driver.ajar</code>
+        </article>
+        <article class="meter">
+          <div class="meter-head"><h3>Engine speed</h3><span id="rpm-status" class="badge">Unavailable</span></div>
+          <div class="reading"><span id="rpm-value">—</span> <small>rpm</small></div>
+          <code>engine.rpm</code>
+        </article>
+        <article class="meter">
+          <div class="meter-head"><h3>Driver lock</h3><span id="lock-status" class="badge">Unavailable</span></div>
+          <div class="reading door" id="lock-value">—</div>
+          <code>doors.driver.locked</code>
+        </article>
+      </div>
+    </section>
+
+    <div class="workspace">
+      <section class="panel controls" aria-labelledby="controls-title">
+        <div class="section-head"><div><h2 id="controls-title">Adapter controls</h2><p>Simulated vehicle inputs</p></div></div>
+        <div class="controls-body">
+          <form id="speed-form">
+            <label for="speed">Speed <small>(km/h)</small></label>
+            <div class="control-row">
+              <input id="speed" type="number" min="0" max="655.35" step=".01" value="0" required>
+              <button id="send-speed" class="primary" type="submit" disabled>Set speed</button>
+            </div>
+          </form>
+          <form id="rpm-form">
+            <label for="rpm">Engine speed <small>(rpm)</small></label>
+            <div class="control-row">
+              <input id="rpm" type="number" min="0" max="65535" step="1" value="0" required>
+              <button id="send-rpm" class="primary" type="submit" disabled>Set RPM</button>
+            </div>
+          </form>
+          <div class="field">
+            <span id="door-label">Driver door</span>
+            <div class="segmented" role="group" aria-labelledby="door-label">
+              <button type="button" id="door-open" aria-pressed="false">Open</button>
+              <button type="button" id="door-closed" aria-pressed="false">Closed</button>
+            </div>
+          </div>
+          <div class="field">
+            <span id="lock-label">Driver lock</span>
+            <div class="segmented" role="group" aria-labelledby="lock-label">
+              <button type="button" id="lock-locked" aria-pressed="false">Locked</button>
+              <button type="button" id="lock-unlocked" aria-pressed="false">Unlocked</button>
+            </div>
+          </div>
+          <div class="switches">
+            <label class="switch"><span>Periodic speed <small>Every 200 ms</small></span><input id="periodic" type="checkbox" role="switch" checked></label>
+            <label class="switch"><span>Vehicle source <small>Source continuity</small></span><input id="source-ready" type="checkbox" role="switch" checked></label>
+            <label class="switch"><span>Serial traffic <small>Silence to test link timeout</small></span><input id="link" type="checkbox" role="switch" checked></label>
+            <label class="switch"><span>Fragment writes <small>Exercise partial reads</small></span><input id="fragment" type="checkbox" role="switch"></label>
+          </div>
+          <div class="control-row tools">
+            <button id="heartbeat" type="button" disabled>Send heartbeat</button>
+            <button id="attach" type="button" hidden>Detach PTY</button>
+          </div>
+          <div class="field">
+            <label for="fault">Inject a fault</label>
+            <div class="control-row">
+              <select id="fault">
+                <option value="crc">Bad CRC</option>
+                <option value="gap">Sequence gap</option>
+                <option value="payload">Invalid boolean</option>
+                <option value="oversize">Oversized record</option>
+              </select>
+              <button type="button" id="inject" disabled>Inject</button>
+            </div>
+          </div>
+          <p id="feedback" class="feedback" role="status"></p>
+        </div>
+      </section>
+
+      <div class="inspection">
+        <section class="panel" aria-labelledby="wire-title">
+          <div class="section-head wire-head">
+            <div><h2 id="wire-title">Wire monitor</h2><p>Captured on the PTY · 115200 8N1</p></div>
+            <div class="wire-controls">
+              <select id="filter" aria-label="Filter packets">
+                <option value="all">All packets</option>
+                <option value="session">Session &amp; faults</option>
+                <option value="OBSERVATION">Observations</option>
+                <option value="HEARTBEAT">Heartbeats</option>
+              </select>
+              <button id="freeze" type="button" aria-pressed="false">Freeze</button>
+            </div>
+          </div>
+          <div class="table-scroll">
+            <table>
+              <thead><tr><th scope="col">Time</th><th scope="col">Direction</th><th scope="col">Packet</th><th scope="col">Seq</th><th scope="col">CRC</th></tr></thead>
+              <tbody id="packets"></tbody>
+            </table>
+            <p id="empty" class="empty">Waiting for serial traffic.</p>
+          </div>
+          <div id="packet-detail" class="packet-detail">
+            <div class="detail-head"><strong id="packet-title">Packet bytes</strong><span id="packet-size"></span></div>
+            <pre id="packet-hex">Select a packet to inspect its wire bytes.</pre>
+          </div>
+        </section>
+
+        <details class="panel disclosure">
+          <summary>Adapter manifest <span>sim.basic</span></summary>
+          <p>HELLO starts a session. This listen-only profile advertises zero vehicle commands.</p>
+          <pre id="manifest"></pre>
+        </details>
+        <details class="panel disclosure" id="receiver-panel">
+          <summary>Receiver log <span id="receiver-process">starship-vehicled</span></summary>
+          <pre id="logs">Waiting for receiver diagnostics.</pre>
+        </details>
+      </div>
+    </div>
+    <footer><span>Host-side PTY</span><code id="device"></code></footer>
+  </main>
+</body>
+</html>

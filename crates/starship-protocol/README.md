@@ -1,25 +1,14 @@
 # Starship Protocol (`starship-protocol`)
 
-This crate defines the D-Bus interfaces used for communication between different components of the Starship cluster.
+Shared wire types for the ProtoStar serial transport and the vehicle service.
 
-## Protocols
+[`vehicle_signals.rs`](src/vehicle_signals.rs) defines the canonical signal
+names, manifest requirements, and typed values. `VehicleSignal` wraps
+subsystem enums for chassis, engine, and security. Adapter profiles map
+vehicle-specific readings to the canonical names. Subscribers can use
+`State::reading` to access typed values from the existing state messages.
 
-### 1. `Vehicle1` (`com.starship.Vehicle1`)
-Handles real-time vehicle telemetry data.
-- **Source:** `starship-vehicled`
-- **Properties:** Speed, RPM, Fuel Level, Coolant Temp, Engine Load, Battery Voltage.
-
-### 2. `System1` (`com.starship.System1`)
-Handles cluster state, configuration, and secrets.
-- **Source:** `starship-systemd`
-- **Methods:** `SetConfig`, `GetConfig`, `SetSecret`, `GetSecret`.
-- **Properties:** Theme, DistanceUnit, TemperatureUnit.
-
-## Usage
-
-Add this crate as a dependency to use the generated D-Bus proxies:
-
-```rust
-use starship_protocol::SystemProxy;
-// ... use the proxy to call methods or get properties
-```
+See [ProtoStar.MD](../../ProtoStar.MD) for the 1.0 binary packet format, manifest,
+session recovery, and adapter implementation guide. The
+[vehicle service](../starship-vehicled/README.md) serves filtered state through
+the versioned JSON messages in [`vehicle_ipc.rs`](src/vehicle_ipc.rs).

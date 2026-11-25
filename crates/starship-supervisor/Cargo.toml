@@ -1,0 +1,11 @@
+[package]
+name = "starship-supervisor"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+libc = "0.2"
+starship-common.workspace = true
+tempfile = "3"
+tokio = { workspace = true, features = ["signal", "time"] }

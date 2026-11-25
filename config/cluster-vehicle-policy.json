@@ -1,0 +1,10 @@
+{
+  "local": {
+    "10003": {
+      "read": {
+        "signals": ["vehicle.speed", "doors.driver.ajar", "engine.rpm", "doors.driver.locked"],
+        "adapter_details": true
+      }
+    }
+  }
+}
