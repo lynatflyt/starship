@@ -4,19 +4,20 @@ set -eu
 cd "$(dirname "$0")/.."
 bin_dir=${1:-target/debug}
 scratch=$(mktemp -d)
+vehicled_pid=
 cluster_pid=
 simulator_pid=
 cleanup() {
     status=$?
     trap - EXIT
-    for pid in "$simulator_pid" "$cluster_pid"; do
+    for pid in "$simulator_pid" "$cluster_pid" "$vehicled_pid"; do
         if [ -n "$pid" ]; then
             kill -TERM "$pid" 2>/dev/null || :
             wait "$pid" || :
         fi
     done
     if [ "$status" -ne 0 ]; then
-        tail -40 "$scratch/cluster.log" "$scratch/simulator.log" >&2 || :
+        tail -40 "$scratch/vehicled.log" "$scratch/cluster.log" "$scratch/simulator.log" >&2 || :
     fi
     rm -rf "$scratch"
     exit "$status"
@@ -36,17 +37,33 @@ wait_for_ui() {
     return 1
 }
 
+wait_for_socket() {
+    for _ in $(seq 1 100); do
+        if [ -S "$1" ]; then
+            return
+        fi
+        sleep 0.05
+    done
+    echo "Timed out waiting for socket: $1" >&2
+    return 1
+}
+
 simulator() {
     python3 scripts/protostar-sim.py --directory "$scratch/host" "$@"
 }
 
 mkdir -m 700 "$scratch/runtime"
-STARSHIP_RUNTIME_DIR="$scratch/runtime" \
-    STARSHIP_VEHICLE_LOCAL_SOCKET="$scratch/vehicle.sock" \
+STARSHIP_VEHICLE_LOCAL_SOCKET="$scratch/vehicle.sock" \
     STARSHIP_PROTOSTAR_DEVICE="$scratch/host/device/adapter.tty" \
     STARSHIP_VEHICLE_BENCH=1 \
+    "$bin_dir/starship-vehicled" cluster >"$scratch/vehicled.log" 2>&1 &
+vehicled_pid=$!
+wait_for_socket "$scratch/vehicle.sock"
+
+STARSHIP_RUNTIME_DIR="$scratch/runtime" \
+    STARSHIP_VEHICLE_LOCAL_SOCKET="$scratch/vehicle.sock" \
     STARSHIP_TRACE_VEHICLE_UI=1 \
-    "$bin_dir/starship-supervisor" cluster --headless >"$scratch/cluster.log" 2>&1 &
+    "$bin_dir/starshipd" cluster --headless >"$scratch/cluster.log" 2>&1 &
 cluster_pid=$!
 wait_for_ui "Adapter disconnected |  | — | Door status unavailable | Vehicle source unavailable"
 test -S "$scratch/vehicle.sock"
@@ -82,10 +99,10 @@ for fault in crc gap payload oversize; do
     test "$(grep -c 'ProtoStar HELLO received' "$scratch/simulator.log")" -gt "$sessions"
     wait_for_ui "Listen-only | 27.35 km/h | Driver door closed"
 done
-grep -Fq 'ProtoStar resync: invalid packet framing or CRC' "$scratch/cluster.log"
-grep -Fq 'ProtoStar resync: ProtoStar sequence gap' "$scratch/cluster.log"
-grep -Fq 'ProtoStar resync: invalid value for doors.driver.ajar' "$scratch/cluster.log"
-grep -Fq 'ProtoStar resync: oversize packet' "$scratch/cluster.log"
+grep -Fq 'ProtoStar resync: invalid packet framing or CRC' "$scratch/vehicled.log"
+grep -Fq 'ProtoStar resync: ProtoStar sequence gap' "$scratch/vehicled.log"
+grep -Fq 'ProtoStar resync: invalid value for doors.driver.ajar' "$scratch/vehicled.log"
+grep -Fq 'ProtoStar resync: oversize packet' "$scratch/vehicled.log"
 simulator set --link-down
 wait_for_ui "Adapter disconnected"
 simulator set --link-up

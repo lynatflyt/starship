@@ -1,0 +1,392 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+
+PROFILE="${1:?Usage: $0 <cluster|infotainment>}"
+case "${PROFILE}" in
+    cluster|infotainment)
+        ;;
+    *)
+        echo "Unsupported QEMU dev profile: ${PROFILE} (expected cluster or infotainment)" >&2
+        exit 2
+        ;;
+esac
+
+for cmd in qemu-system-x86_64 qemu-img curl ssh-keygen clang lld python3; do
+    if ! command -v "${cmd}" >/dev/null 2>&1; then
+        echo "Missing required host tool: ${cmd}" >&2
+        exit 1
+    fi
+done
+
+QEMU_ROOT="${STARSHIP_QEMU_ROOT:-.protostar/qemu}"
+CACHE_DIR="${QEMU_ROOT}/cache"
+PROFILE_DIR="${QEMU_ROOT}/${PROFILE}"
+BASE_IMAGE="${CACHE_DIR}/alpine-3.24.4-x86_64-cloudinit-r0.qcow2"
+BASE_IMAGE_URL="${STARSHIP_ALPINE_CLOUD_URL:-https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/cloud/alpine-3.24.4-x86_64-cloudinit-r0.qcow2}"
+BASE_IMAGE_SHA512="deaf133ef03ea58fc38abcfe11ec8847d97a7e4b30b9ec5d9df62b945eead7a59638464bd4a421caca6498fe8e4ee5d0c8e21d828c34ec529aecc88ab6f01364"
+DISK_IMAGE="${PROFILE_DIR}/starship-${PROFILE}-dev.qcow2"
+DISK_TMP="${DISK_IMAGE}.tmp"
+DISK_SIZE="${STARSHIP_QEMU_DISK_SIZE:-4G}"
+SSH_KEY="${QEMU_ROOT}/id_ed25519"
+MEMORY="${STARSHIP_QEMU_MEMORY:-2048}"
+CPUS="${STARSHIP_QEMU_CPUS:-2}"
+
+mkdir -p "${CACHE_DIR}" "${PROFILE_DIR}"
+
+if [ ! -f "${SSH_KEY}" ]; then
+    echo "Generating QEMU dev SSH keypair at ${SSH_KEY}..."
+    ssh-keygen -t ed25519 -N "" -C "starship-qemu-dev" -f "${SSH_KEY}" >/dev/null
+    chmod 0600 "${SSH_KEY}"
+fi
+
+echo "Building Alpine musl binaries for ${PROFILE}..."
+BIN_PKGS=(-p starship-compositor -p starship-placeholder -p starship-vehicled)
+if [ "${PROFILE}" = "cluster" ]; then
+    BIN_PKGS+=(-p starship-shell)
+fi
+./scripts/build-alpine-musl.sh "${BIN_PKGS[@]}"
+./scripts/build-alpine-musl.sh -p starshipd --features dev-reload
+
+MUSL_BIN_DIR="${CARGO_TARGET_DIR:-target}/x86_64-unknown-linux-musl/debug"
+
+if [ ! -f "${BASE_IMAGE}" ]; then
+    echo "Downloading Alpine cloud image to ${BASE_IMAGE}..."
+    curl -fL --progress-bar "${BASE_IMAGE_URL}" -o "${BASE_IMAGE}.part"
+    if [ "${BASE_IMAGE_URL}" = "https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/cloud/alpine-3.24.4-x86_64-cloudinit-r0.qcow2" ]; then
+        echo "${BASE_IMAGE_SHA512}  ${BASE_IMAGE}.part" | sha512sum -c -
+    fi
+    mv -f "${BASE_IMAGE}.part" "${BASE_IMAGE}"
+fi
+
+WORK_DIR="$(mktemp -d)"
+QEMU_PID=""
+cleanup() {
+    local status=$?
+    trap - EXIT
+    if [ -n "${QEMU_PID}" ] && kill -0 "${QEMU_PID}" 2>/dev/null; then
+        kill -TERM "${QEMU_PID}" 2>/dev/null || true
+        wait "${QEMU_PID}" 2>/dev/null || true
+    fi
+    rm -rf "${WORK_DIR}" "${DISK_TMP}"
+    exit "${status}"
+}
+trap cleanup EXIT INT TERM
+
+STAGE="${WORK_DIR}/rootfs"
+mkdir -p \
+    "${STAGE}/usr/local/bin" \
+    "${STAGE}/etc/init.d" \
+    "${STAGE}/etc/conf.d" \
+    "${STAGE}/etc/starship" \
+    "${STAGE}/etc/udev/rules.d" \
+    "${STAGE}/root/.ssh"
+
+cp "${MUSL_BIN_DIR}/starshipd" "${STAGE}/usr/local/bin/starshipd"
+cp "${MUSL_BIN_DIR}/starship-compositor" "${STAGE}/usr/local/bin/starship-compositor"
+cp "${MUSL_BIN_DIR}/starship-placeholder" "${STAGE}/usr/local/bin/starship-placeholder"
+cp "${MUSL_BIN_DIR}/starship-vehicled" "${STAGE}/usr/local/bin/starship-vehicled"
+if [ "${PROFILE}" = "cluster" ]; then
+    cp "${MUSL_BIN_DIR}/starship-shell" "${STAGE}/usr/local/bin/starship-shell"
+    cp "config/cluster-vehicle-policy.json" "${STAGE}/etc/starship/vehicle-policy.json"
+    cp "deploy/udev/99-starship-protostar.rules" "${STAGE}/etc/udev/rules.d/99-starship-protostar.rules"
+fi
+chmod 0755 "${STAGE}/usr/local/bin/"*
+
+cp "deploy/openrc/starship-dev-overlay" "${STAGE}/etc/init.d/starship-dev-overlay"
+cp "deploy/openrc/starship-vehicled" "${STAGE}/etc/init.d/starship-vehicled"
+cp "deploy/openrc/starshipd" "${STAGE}/etc/init.d/starshipd"
+chmod 0755 "${STAGE}/etc/init.d/"*
+
+cat > "${STAGE}/etc/conf.d/seatd" <<'EOF'
+command_args="-u starship-display -g starship-display"
+EOF
+
+if [ "${PROFILE}" = "cluster" ]; then
+    cat > "${STAGE}/etc/conf.d/starship-vehicled" <<'EOF'
+STARSHIP_PROFILE="cluster"
+STARSHIP_VEHICLED_USER="starship-cluster-vehicled"
+STARSHIP_VEHICLE_LOCAL_SOCKET="/run/starship-vehicle/vehicle.sock"
+STARSHIP_VEHICLE_POLICY="/etc/starship/vehicle-policy.json"
+STARSHIP_PROTOSTAR_DEVICE="/dev/ttyUSB0"
+EOF
+    cat > "${STAGE}/etc/conf.d/starshipd" <<'EOF'
+STARSHIP_PROFILE="cluster"
+STARSHIP_DISPLAY_FLAG="--drm"
+STARSHIP_VEHICLE_LOCAL_SOCKET="/run/starship-vehicle/vehicle.sock"
+STARSHIP_VEHICLE_OPENRC_SERVICE="starship-vehicled"
+EOF
+else
+    cat > "${STAGE}/etc/conf.d/starship-vehicled" <<'EOF'
+STARSHIP_PROFILE="infotainment"
+STARSHIP_VEHICLED_USER="starship-infotainment-vehicled"
+STARSHIP_VEHICLE_LOCAL_SOCKET="/run/starship-vehicle/vehicle.sock"
+EOF
+    cat > "${STAGE}/etc/conf.d/starshipd" <<'EOF'
+STARSHIP_PROFILE="infotainment"
+STARSHIP_DISPLAY_FLAG="--drm"
+STARSHIP_VEHICLE_LOCAL_SOCKET="/run/starship-vehicle/vehicle.sock"
+EOF
+fi
+
+cp "${SSH_KEY}.pub" "${STAGE}/root/.ssh/authorized_keys"
+chmod 0700 "${STAGE}/root/.ssh"
+chmod 0600 "${STAGE}/root/.ssh/authorized_keys"
+
+tar -C "${STAGE}" --owner=0 --group=0 -czf "${WORK_DIR}/payload.tar.gz" .
+
+cp "${BASE_IMAGE}" "${DISK_TMP}"
+qemu-img resize "${DISK_TMP}" "${DISK_SIZE}" >/dev/null
+
+SSH_PUBKEY="$(cat "${SSH_KEY}.pub")"
+
+cat > "${WORK_DIR}/meta-data" <<EOF
+instance-id: starship-${PROFILE}-setup
+local-hostname: starship-${PROFILE}
+EOF
+
+cat > "${WORK_DIR}/provision.sh" <<'EOF'
+#!/bin/sh
+set -eu
+
+exec </dev/null >/dev/ttyS0 2>&1
+set -x
+
+HOST_URL="$1"
+PROFILE="$2"
+
+report_fail() {
+    wget -qO- --post-data="fail" "${HOST_URL}/status" >/dev/null 2>&1 || true
+    poweroff || true
+}
+trap report_fail EXIT
+
+ALPINE_VER="$(cut -d. -f1,2 /etc/alpine-release)"
+cat > /etc/apk/repositories <<REPO
+https://dl-cdn.alpinelinux.org/alpine/v${ALPINE_VER}/main
+https://dl-cdn.alpinelinux.org/alpine/v${ALPINE_VER}/community
+REPO
+
+apk update
+apk add --no-cache parted e2fsprogs-extra
+
+if [ -b /dev/vda3 ]; then
+    printf 'Fix\n' | parted ---pretend-input-tty /dev/vda print >/dev/null 2>&1 || true
+    parted -s /dev/vda resizepart 3 100% || true
+    resize2fs /dev/vda3 || true
+fi
+df -h
+
+apk add --no-cache \
+    eudev \
+    udev-init-scripts \
+    udev-init-scripts-openrc \
+    seatd \
+    seatd-openrc \
+    weston \
+    weston-backend-drm \
+    weston-backend-headless \
+    mesa-dri-gallium \
+    mesa-egl \
+    wayland-libs-egl \
+    wayland-libs-client \
+    libxkbcommon \
+    font-dejavu \
+    fontconfig \
+    openssh-server \
+    openssh-server-common-openrc \
+    rsync
+
+if ! modinfo virtio_gpu >/dev/null 2>&1 || ! modinfo ftdi_sio >/dev/null 2>&1; then
+    apk add --no-cache linux-firmware-none linux-lts
+    for cfg in /boot/limine.conf /boot/limine/limine.conf /boot/EFI/limine/limine.conf; do
+        if [ -f "${cfg}" ]; then
+            sed -i 's/vmlinuz-virt/vmlinuz-lts/g; s/initramfs-virt/initramfs-lts/g' "${cfg}"
+        fi
+    done
+    apk del linux-virt || true
+fi
+for cfg in /boot/limine.conf /boot/limine/limine.conf /boot/EFI/limine/limine.conf; do
+    if [ -f "${cfg}" ]; then
+        sed -i 's/^timeout:.*/timeout: 1/' "${cfg}"
+    fi
+done
+ls -la /boot
+
+ensure_group() {
+    local gid="$1" name="$2"
+    if ! grep -q ":${gid}:" /etc/group; then
+        addgroup -g "${gid}" "${name}"
+    fi
+}
+
+ensure_user() {
+    local uid="$1" gid="$2" name="$3" group="$4"
+    ensure_group "${gid}" "${group}"
+    if ! grep -q ":${uid}:" /etc/passwd; then
+        adduser -D -H -s /sbin/nologin -u "${uid}" -G "${group}" "${name}"
+    fi
+}
+
+ensure_group 10006 starship-vehicle-clients
+ensure_user 10001 10001 starship-userland starship-userland
+ensure_user 10002 10002 starship-cluster-vehicled starship-cluster-vehicled
+ensure_user 10003 10003 starship-cluster-ui starship-cluster-ui
+ensure_user 10004 10004 starship-display starship-display
+ensure_user 10005 10005 starship-infotainment-vehicled starship-infotainment-vehicled
+addgroup starship-cluster-vehicled starship-vehicle-clients 2>/dev/null || true
+addgroup starship-cluster-ui starship-vehicle-clients 2>/dev/null || true
+
+wget -qO /tmp/payload.tar.gz "${HOST_URL}/payload.tar.gz"
+tar -xzf /tmp/payload.tar.gz -C /
+rm -f /tmp/payload.tar.gz
+chmod 0700 /root/.ssh
+chmod 0600 /root/.ssh/authorized_keys
+sed -i 's/^root:[^:]*:/root:*:/' /etc/shadow
+
+mkdir -p /etc/ssh/sshd_config.d
+cat > /etc/ssh/sshd_config.d/99-starship-dev.conf <<'SSH'
+PermitRootLogin prohibit-password
+PubkeyAuthentication yes
+SSH
+if [ -f /etc/ssh/sshd_config ] && ! grep -q '^Include /etc/ssh/sshd_config.d' /etc/ssh/sshd_config; then
+    printf '
+PermitRootLogin prohibit-password
+PubkeyAuthentication yes
+' >> /etc/ssh/sshd_config
+fi
+
+sed -i 's/-g seat //' /etc/init.d/seatd || true
+rc-update add udev sysinit
+rc-update add udev-trigger sysinit
+rc-update add udev-settle sysinit
+rc-update add seatd default
+rc-update add sshd default
+rc-update add starship-dev-overlay default
+rc-update add starship-vehicled default
+rc-update add starshipd default
+
+for svc in cloud-init-hotplugd cloud-init cloud-config cloud-final; do
+    rc-update del "${svc}" default 2>/dev/null || true
+done
+mkdir -p /etc/cloud
+touch /etc/cloud/cloud-init.disabled
+
+cat > /etc/local.d/10-starship-modules.start <<'MODS'
+#!/bin/sh
+modprobe virtio_gpu 2>/dev/null || true
+modprobe ftdi_sio 2>/dev/null || true
+modprobe overlay 2>/dev/null || true
+MODS
+chmod 0755 /etc/local.d/10-starship-modules.start
+rc-update add local default
+
+df -h
+sync
+trap - EXIT
+wget -qO- --post-data="ok" "${HOST_URL}/status" >/dev/null 2>&1 || true
+poweroff
+EOF
+
+python3 - "${WORK_DIR}" "${PROFILE}" "${SSH_PUBKEY}" <<'PY'
+import base64, os, sys
+work_dir, profile, pubkey = sys.argv[1], sys.argv[2], sys.argv[3]
+with open(os.path.join(work_dir, "provision.sh"), "rb") as f:
+    script_b64 = base64.b64encode(f.read()).decode("ascii")
+user_data = f"""#cloud-config
+hostname: starship-{profile}
+ssh_authorized_keys:
+  - {pubkey}
+write_files:
+  - path: /tmp/starship-provision.sh
+    permissions: '0755'
+    encoding: b64
+    content: {script_b64}
+runcmd:
+  - [ /bin/sh, /tmp/starship-provision.sh, "http://10.0.2.2:__PORT__", "{profile}" ]
+"""
+with open(os.path.join(work_dir, "user-data.tmpl"), "w") as f:
+    f.write(user_data)
+PY
+
+STATUS_FILE="${WORK_DIR}/provision.status"
+PORT_FILE="${WORK_DIR}/http.port"
+
+python3 - "${WORK_DIR}" "${PORT_FILE}" "${STATUS_FILE}" <<'PY' &
+import functools, http.server, os, sys
+
+work_dir, port_file, status_file = sys.argv[1], sys.argv[2], sys.argv[3]
+
+class Handler(http.server.SimpleHTTPRequestHandler):
+    def do_POST(self):
+        if self.path == "/status":
+            length = int(self.headers.get("Content-Length", "0"))
+            body = self.rfile.read(length).decode("utf-8", "replace").strip()
+            with open(status_file, "w") as f:
+                f.write(body)
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"ack\n")
+        else:
+            self.send_response(404)
+            self.end_headers()
+    def log_message(self, fmt, *args):
+        pass
+
+handler = functools.partial(Handler, directory=work_dir)
+httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+port = httpd.server_address[1]
+with open(os.path.join(work_dir, "user-data.tmpl")) as f:
+    ud = f.read().replace("__PORT__", str(port))
+with open(os.path.join(work_dir, "user-data"), "w") as f:
+    f.write(ud)
+with open(port_file, "w") as f:
+    f.write(str(port))
+httpd.serve_forever()
+PY
+HTTP_PID=$!
+trap 'kill "${HTTP_PID}" 2>/dev/null || true; cleanup' EXIT INT TERM
+
+for _ in $(seq 1 50); do
+    if [ -s "${PORT_FILE}" ]; then
+        break
+    fi
+    sleep 0.1
+done
+HTTP_PORT="$(cat "${PORT_FILE}")"
+
+ACCEL_ARGS=()
+if [ "${STARSHIP_QEMU_ACCEL:-auto}" != "tcg" ] && [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
+    ACCEL_ARGS=(-enable-kvm -cpu host)
+else
+    ACCEL_ARGS=(-cpu max)
+fi
+
+echo "Provisioning Alpine ${PROFILE} VM via QEMU (port ${HTTP_PORT})..."
+qemu-system-x86_64 \
+    "${ACCEL_ARGS[@]}" \
+    -m "${MEMORY}" \
+    -smp "${CPUS}" \
+    -drive "file=${DISK_TMP},format=qcow2,if=virtio" \
+    -netdev user,id=net0 \
+    -device virtio-net-pci,netdev=net0 \
+    -smbios "type=1,serial=ds=nocloud;s=http://10.0.2.2:${HTTP_PORT}/" \
+    -display none \
+    -serial mon:stdio \
+    -no-reboot &
+QEMU_PID=$!
+
+wait "${QEMU_PID}"
+QEMU_PID=""
+
+kill "${HTTP_PID}" 2>/dev/null || true
+wait "${HTTP_PID}" 2>/dev/null || true
+
+if [ ! -f "${STATUS_FILE}" ] || [ "$(cat "${STATUS_FILE}")" != "ok" ]; then
+    echo "Alpine ${PROFILE} provisioning failed!" >&2
+    exit 1
+fi
+
+mv -f "${DISK_TMP}" "${DISK_IMAGE}"
+echo "Provisioned ${DISK_IMAGE}"

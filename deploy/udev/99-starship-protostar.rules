@@ -1,0 +1,3 @@
+# Grant the cluster vehicle daemon (UID 10002, GID 10006) exclusive RW access
+# to ProtoStar USB-Serial adapters (/dev/ttyUSB* in QEMU and hardware bench).
+SUBSYSTEM=="tty", KERNEL=="ttyUSB*", OWNER="10002", GROUP="10006", MODE="0600"

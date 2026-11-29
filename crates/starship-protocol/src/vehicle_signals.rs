@@ -1,6 +1,7 @@
 //! Canonical vehicle readings shared by ProtoStar profiles and state consumers.
 
 use crate::protostar::{Signal, SignalKind};
+use protostar_types::signals::CanonicalSignal;
 use serde_json::Value;
 
 /// Signal identity is independent of an adapter's numeric wire ID.
@@ -35,6 +36,28 @@ pub enum VehicleValue {
     DriverDoorLocked(bool),
 }
 
+impl From<VehicleSignal> for CanonicalSignal {
+    fn from(signal: VehicleSignal) -> Self {
+        match signal {
+            VehicleSignal::Chassis(ChassisSignal::Speed) => Self::VehicleSpeed,
+            VehicleSignal::Engine(EngineSignal::Rpm) => Self::EngineRpm,
+            VehicleSignal::Security(SecuritySignal::DriverDoorAjar) => Self::DriverDoorAjar,
+            VehicleSignal::Security(SecuritySignal::DriverDoorLocked) => Self::DriverDoorLocked,
+        }
+    }
+}
+
+impl From<CanonicalSignal> for VehicleSignal {
+    fn from(signal: CanonicalSignal) -> Self {
+        match signal {
+            CanonicalSignal::VehicleSpeed => Self::Chassis(ChassisSignal::Speed),
+            CanonicalSignal::EngineRpm => Self::Engine(EngineSignal::Rpm),
+            CanonicalSignal::DriverDoorAjar => Self::Security(SecuritySignal::DriverDoorAjar),
+            CanonicalSignal::DriverDoorLocked => Self::Security(SecuritySignal::DriverDoorLocked),
+        }
+    }
+}
+
 impl VehicleSignal {
     pub const ALL: &'static [Self] = &[
         Self::Chassis(ChassisSignal::Speed),
@@ -44,19 +67,16 @@ impl VehicleSignal {
     ];
 
     pub const fn name(self) -> &'static str {
-        match self {
-            Self::Chassis(ChassisSignal::Speed) => "vehicle.speed",
-            Self::Engine(EngineSignal::Rpm) => "engine.rpm",
-            Self::Security(SecuritySignal::DriverDoorAjar) => "doors.driver.ajar",
-            Self::Security(SecuritySignal::DriverDoorLocked) => "doors.driver.locked",
-        }
+        CanonicalSignal::name(match self {
+            Self::Chassis(ChassisSignal::Speed) => CanonicalSignal::VehicleSpeed,
+            Self::Engine(EngineSignal::Rpm) => CanonicalSignal::EngineRpm,
+            Self::Security(SecuritySignal::DriverDoorAjar) => CanonicalSignal::DriverDoorAjar,
+            Self::Security(SecuritySignal::DriverDoorLocked) => CanonicalSignal::DriverDoorLocked,
+        })
     }
 
     pub fn from_name(name: &str) -> Option<Self> {
-        Self::ALL
-            .iter()
-            .copied()
-            .find(|signal| signal.name() == name)
+        CanonicalSignal::from_name(name).map(Self::from)
     }
 
     /// Check that a wire declaration has the semantics of this canonical name.

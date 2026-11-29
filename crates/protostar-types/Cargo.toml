@@ -1,0 +1,16 @@
+[package]
+name = "protostar-types"
+description = "no_std ProtoStar 1.0 vehicle telemetry wire types and adapter session glue"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+keywords = ["protostar", "automotive", "telemetry", "can", "no-std"]
+categories = ["embedded", "no-std", "network-programming"]
+
+[features]
+default = []
+std = []
+
+[dev-dependencies]
+serde_json.workspace = true

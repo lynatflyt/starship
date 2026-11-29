@@ -8,7 +8,7 @@ use starship_protocol::{
     vehicle_ipc::{CommandStatus, State},
     vehicle_signals::VehicleSignal,
 };
-use std::{collections::BTreeMap, path::Path};
+use std::{collections::BTreeMap, io, path::Path};
 use tokio::{
     sync::watch,
     time::{interval, sleep, timeout, Duration, Instant},
@@ -28,13 +28,27 @@ pub async fn run(
         return std::future::pending().await;
     };
 
+    let mut last_open_error: Option<String> = None;
     loop {
-        if let Ok(serial) = Serial::open(endpoint) {
-            let result = receive(serial, profile, state, commands).await;
-            commands.clear();
-            publish(state, &Snapshot::default());
-            if let Err(error) = result {
-                eprintln!("ProtoStar disconnected: {error:#}");
+        match Serial::open(endpoint) {
+            Ok(serial) => {
+                last_open_error = None;
+                let result = receive(serial, profile, state, commands).await;
+                commands.clear();
+                publish(state, &Snapshot::default());
+                if let Err(error) = result {
+                    eprintln!("ProtoStar disconnected: {error:#}");
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                last_open_error = None;
+            }
+            Err(error) => {
+                let message = error.to_string();
+                if last_open_error.as_deref() != Some(message.as_str()) {
+                    eprintln!("ProtoStar unavailable at {}: {message}", endpoint.display());
+                    last_open_error = Some(message);
+                }
             }
         }
         sleep(Duration::from_millis(250)).await;

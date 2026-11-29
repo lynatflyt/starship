@@ -5,7 +5,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
-RUN cargo build --locked --release --workspace
+RUN cargo build --locked --release \
+    -p starshipd -p starship-compositor -p starship-placeholder -p starship-vehicled -p starship-shell
 
 FROM debian:trixie-slim AS runtime
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -14,9 +15,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && install -d -m 0711 /run/starship \
     && install -d -m 0700 -o 10002 /run/starship-vehicle
 ENV STARSHIP_RUNTIME_DIR=/run/starship STARSHIP_ISOLATE_USERS=1 HOME=/tmp
-COPY --from=build /src/target/release/starship-supervisor /src/target/release/starship-compositor /src/target/release/starship-placeholder /src/target/release/starship-vehicled /usr/local/bin/
+COPY --from=build /src/target/release/starshipd /src/target/release/starship-compositor /src/target/release/starship-placeholder /src/target/release/starship-vehicled /usr/local/bin/
+COPY deploy/container/starship-container.sh /usr/local/bin/starship-container
+RUN chmod 0755 /usr/local/bin/starship-container
 USER 0:0
-ENTRYPOINT ["/usr/local/bin/starship-supervisor"]
+ENTRYPOINT ["/usr/local/bin/starship-container"]
 HEALTHCHECK --interval=2s --timeout=1s --start-period=25s --retries=3 CMD test -f /run/starship/ready
 
 FROM runtime AS cluster

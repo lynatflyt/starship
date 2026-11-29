@@ -1,0 +1,20 @@
+[package]
+name = "protostar-bench"
+description = "Native Rust + Qt 6 ProtoStar 1.0 bench simulator and wire visualizer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+libc = "0.2"
+protostar-types = { workspace = true, features = ["std"] }
+serde.workspace = true
+serde_json.workspace = true
+starship-protocol.workspace = true
+tempfile = "3"
+
+[build-dependencies]
+cc = "1.2"
+pkg-config = "0.3"

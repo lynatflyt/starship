@@ -1,0 +1,6 @@
+[Unit]
+Description=Report failure of starship-vehicled
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/logger -t starship-vehicled -p daemon.err "starship-vehicled entered failed state; check journalctl -u starship-vehicled"

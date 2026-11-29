@@ -2,18 +2,15 @@ use smithay::{
     backend::renderer::utils::on_commit_buffer_handler,
     delegate_compositor, delegate_data_device, delegate_output, delegate_seat, delegate_shm,
     delegate_xdg_decoration, delegate_xdg_shell,
-    desktop::{Space, Window},
+    desktop::{Space, Window, WindowSurfaceType},
     input::{keyboard::XkbConfig, Seat, SeatHandler, SeatState},
     output::Output,
-    reexports::{
-        calloop::LoopSignal,
-        wayland_server::{
-            backend::{ClientData, ClientId, DisconnectReason, ObjectId},
-            protocol::wl_surface::WlSurface,
-            Client, DisplayHandle, Resource,
-        },
+    reexports::wayland_server::{
+        backend::{ClientData, ClientId, DisconnectReason, ObjectId},
+        protocol::wl_surface::WlSurface,
+        Client, DisplayHandle, Resource,
     },
-    utils::{Clock, Logical, Monotonic, Rectangle},
+    utils::{Clock, Logical, Monotonic, Point, Rectangle},
     wayland::{
         buffer::BufferHandler,
         compositor::{CompositorClientState, CompositorHandler, CompositorState},
@@ -40,8 +37,6 @@ static DEFAULT_CLIENT_STATE: LazyLock<CompositorClientState> =
 
 /// Main compositor state struct
 pub struct Starship {
-    /// Loop signal to stop the event loop
-    pub loop_signal: LoopSignal,
     /// Monotonic clock for timing
     pub clock: Clock<Monotonic>,
     /// Display handle for Wayland
@@ -50,12 +45,14 @@ pub struct Starship {
     // Wayland state
     pub compositor_state: CompositorState,
     pub xdg_shell_state: XdgShellState,
+    // Keeps the zxdg_decoration_manager_v1 global state registered.
+    #[allow(dead_code)]
     pub xdg_decoration_state: XdgDecorationState,
     pub shm_state: ShmState,
     pub seat_state: SeatState<Self>,
     pub data_device_state: DataDeviceState,
 
-    /// The seat (input devices)
+    /// The seat handling pointer, touch, and keyboard input for applets
     pub seat: Seat<Self>,
     /// Window management space
     pub space: Space<Window>,
@@ -66,11 +63,7 @@ pub struct Starship {
 }
 
 impl Starship {
-    pub fn new(
-        display_handle: DisplayHandle,
-        loop_signal: LoopSignal,
-        has_quick_settings: bool,
-    ) -> Self {
+    pub fn new(display_handle: DisplayHandle, has_quick_settings: bool) -> Self {
         let clock = Clock::new();
 
         // Initialize Wayland globals
@@ -86,12 +79,12 @@ impl Starship {
         seat.add_keyboard(XkbConfig::default(), 200, 25)
             .expect("Failed to add keyboard");
         seat.add_pointer();
+        seat.add_touch();
 
         // Create window space
         let space = Space::default();
 
         Self {
-            loop_signal,
             clock,
             display_handle,
             compositor_state,
@@ -146,6 +139,16 @@ impl Starship {
                 self.space.map_element(window, geometry.loc, false);
             }
         }
+    }
+
+    pub fn surface_under(
+        &self,
+        pos: Point<f64, Logical>,
+    ) -> Option<(WlSurface, Point<f64, Logical>)> {
+        let (window, window_loc) = self.space.element_under(pos)?;
+        let (surface, surface_loc) =
+            window.surface_under(pos - window_loc.to_f64(), WindowSurfaceType::ALL)?;
+        Some((surface, (window_loc + surface_loc).to_f64()))
     }
 }
 

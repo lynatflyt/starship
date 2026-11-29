@@ -1,6 +1,10 @@
 use anyhow::{Context, Result};
 use smithay::{
     backend::{
+        input::{
+            AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, InputEvent,
+            KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent, TouchEvent,
+        },
         renderer::{
             damage::OutputDamageTracker,
             element::{
@@ -10,16 +14,27 @@ use smithay::{
             gles::{GlesError, GlesFrame, GlesRenderer},
             utils::CommitCounter,
         },
-        winit::{self, WinitEvent, WinitGraphicsBackend},
+        winit::{self, WinitEvent, WinitGraphicsBackend, WinitInput},
+    },
+    input::{
+        keyboard::FilterResult,
+        pointer::{AxisFrame, ButtonEvent, MotionEvent as PointerMotionEvent},
+        touch::{DownEvent, MotionEvent as TouchMotionEvent, UpEvent},
     },
     output::{Mode, Output, PhysicalProperties, Subpixel},
     reexports::calloop::EventLoop,
     reexports::wayland_server::Resource,
-    utils::{Physical, Rectangle, Scale, Transform},
+    utils::{Logical, Physical, Point, Rectangle, Scale, Size, Transform, SERIAL_COUNTER},
     wayland::socket::ListeningSocketSource,
 };
 use starship_common::launch::AppletRole;
-use std::{collections::HashMap, env, fs, io, path::Path, sync::Arc, time::Duration};
+use std::{
+    collections::{hash_map::Entry, HashMap},
+    env, fs, io,
+    path::Path,
+    sync::Arc,
+    time::Duration,
+};
 use tracing::{error, info, warn};
 
 use crate::state::{ClientState, Starship};
@@ -29,7 +44,7 @@ const FRAME_TIME_MS: u64 = 16;
 /// Render element enum that can hold either solid colors or wayland surfaces
 pub enum CompositorRenderElement {
     Solid(SolidColorRenderElement),
-    Surface(WaylandSurfaceRenderElement<GlesRenderer>),
+    Surface(Box<WaylandSurfaceRenderElement<GlesRenderer>>),
 }
 
 impl Element for CompositorRenderElement {
@@ -113,7 +128,7 @@ impl From<SolidColorRenderElement> for CompositorRenderElement {
 
 impl From<WaylandSurfaceRenderElement<GlesRenderer>> for CompositorRenderElement {
     fn from(e: WaylandSurfaceRenderElement<GlesRenderer>) -> Self {
-        CompositorRenderElement::Surface(e)
+        CompositorRenderElement::Surface(Box::new(e))
     }
 }
 
@@ -121,8 +136,7 @@ impl From<WaylandSurfaceRenderElement<GlesRenderer>> for CompositorRenderElement
 pub fn run() -> Result<()> {
     let runtime = env::var_os("XDG_RUNTIME_DIR").context("XDG_RUNTIME_DIR is required")?;
     let runtime = Path::new(&runtime);
-    let profile =
-        env::var("STARSHIP_PROFILE").context("Start the compositor through starship-supervisor")?;
+    let profile = env::var("STARSHIP_PROFILE").context("Start the compositor through starshipd")?;
     let title = format!("Starship {profile}");
     // Create the event loop
     let mut event_loop: EventLoop<Starship> =
@@ -146,12 +160,7 @@ pub fn run() -> Result<()> {
     info!(windowed, "Winit backend initialized");
 
     // Create compositor state
-    let loop_signal = event_loop.get_signal();
-    let mut state = Starship::new(
-        display_handle.clone(),
-        loop_signal,
-        profile == "infotainment",
-    );
+    let mut state = Starship::new(display_handle.clone(), profile == "infotainment");
 
     // Create the output (represents the display)
     let output = Output::new(
@@ -172,22 +181,24 @@ pub fn run() -> Result<()> {
 
     state.set_output(output.clone());
 
-    // Pump events to get actual window size after maximize
+    // Read any immediately available size; later maximize/resize events are handled in the loop.
     let initial_size = backend.window().inner_size();
     let mut final_w = initial_size.width as i32;
     let mut final_h = initial_size.height as i32;
-    for _ in 0..10 {
-        winit_event_loop.dispatch_new_events(|event| {
-            if let WinitEvent::Resized { size, .. } = event {
-                info!(w = size.w, h = size.h, "Initial window size detected");
-                final_w = size.w;
-                final_h = size.h;
-            }
-        });
-        std::thread::sleep(Duration::from_millis(50));
+    winit_event_loop.dispatch_new_events(|event| {
+        if let WinitEvent::Resized { size, .. } = event {
+            info!(w = size.w, h = size.h, "Initial window size detected");
+            final_w = size.w;
+            final_h = size.h;
+        }
+    });
+    if final_w <= 0 || final_h <= 0 {
+        final_w = 1280;
+        final_h = 800;
     }
 
-    // Now set the output mode with the final size after maximize
+    // Set the initial output mode; WinitEvent::Resized updates it if the WM resizes/maximizes.
+    let mut output_size: Size<i32, Logical> = (final_w, final_h).into();
     let mode = Mode {
         size: (final_w, final_h).into(),
         refresh: 60_000,
@@ -195,7 +206,7 @@ pub fn run() -> Result<()> {
     output.change_current_state(Some(mode), None, None, None);
     output.set_preferred(mode);
 
-    info!(w = final_w, h = final_h, "Using final screen dimensions");
+    info!(w = final_w, h = final_h, "Using initial screen dimensions");
 
     // Create damage tracker for efficient rendering
     let mut damage_tracker = OutputDamageTracker::from_output(&output);
@@ -231,6 +242,7 @@ pub fn run() -> Result<()> {
         winit_event_loop.dispatch_new_events(|event| match event {
             WinitEvent::Resized { size, .. } => {
                 info!(w = size.w, h = size.h, "Window resized");
+                output_size = (size.w, size.h).into();
                 let mode = Mode {
                     size,
                     refresh: 60_000,
@@ -239,7 +251,9 @@ pub fn run() -> Result<()> {
                 output.set_preferred(mode);
                 state.layout_windows();
             }
-            WinitEvent::Input(_) => {}
+            WinitEvent::Input(event) => {
+                handle_input_event(&mut state, event, output_size);
+            }
             WinitEvent::Focus(_) => {}
             WinitEvent::Redraw => {
                 // Request redraw - handled in render_frame below
@@ -258,24 +272,38 @@ pub fn run() -> Result<()> {
             .dispatch_clients(&mut state)
             .context("dispatch Wayland clients")?;
 
+        let mut title_changed = false;
         for role in AppletRole::ALL {
-            if !failures.contains_key(&role) {
-                match fs::read_to_string(role.failure(runtime)) {
+            match failures.entry(role) {
+                Entry::Vacant(entry) => match fs::read_to_string(role.failure(runtime)) {
                     Ok(message) if !message.is_empty() => {
                         error!(?role, %message, "Applet retries exhausted");
-                        failures.insert(role, message);
-                        let messages = AppletRole::ALL
-                            .iter()
-                            .filter_map(|role| failures.get(role))
-                            .map(String::as_str)
-                            .collect::<Vec<_>>()
-                            .join(" | ");
-                        backend.window().set_title(&format!("{title} — {messages}"));
+                        entry.insert(message);
+                        title_changed = true;
                     }
                     Ok(_) => {}
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                     Err(error) => return Err(error).context("read applet failure"),
+                },
+                Entry::Occupied(entry) => {
+                    if !role.failure(runtime).exists() {
+                        entry.remove();
+                        title_changed = true;
+                    }
                 }
+            }
+        }
+        if title_changed {
+            let messages = AppletRole::ALL
+                .iter()
+                .filter_map(|role| failures.get(role))
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join(" | ");
+            if messages.is_empty() {
+                backend.window().set_title(&title);
+            } else {
+                backend.window().set_title(&format!("{title} — {messages}"));
             }
         }
 
@@ -303,6 +331,178 @@ pub fn run() -> Result<()> {
 
     info!("Compositor shutdown complete");
     Ok(())
+}
+
+fn handle_input_event(
+    state: &mut Starship,
+    event: InputEvent<WinitInput>,
+    output_size: Size<i32, Logical>,
+) {
+    match event {
+        InputEvent::Keyboard { event } => {
+            if let Some(keyboard) = state.seat.get_keyboard() {
+                let serial = SERIAL_COUNTER.next_serial();
+                keyboard.input::<(), _>(
+                    state,
+                    event.key_code(),
+                    event.state(),
+                    serial,
+                    event.time_msec(),
+                    |_, _, _| FilterResult::Forward,
+                );
+            }
+        }
+        InputEvent::PointerMotionAbsolute { event } => {
+            if let Some(pointer) = state.seat.get_pointer() {
+                let pos = event.position_transformed(output_size);
+                let under = state.surface_under(pos);
+                let serial = SERIAL_COUNTER.next_serial();
+                pointer.motion(
+                    state,
+                    under,
+                    &PointerMotionEvent {
+                        location: pos,
+                        serial,
+                        time: event.time_msec(),
+                    },
+                );
+                pointer.frame(state);
+            }
+        }
+        InputEvent::PointerButton { event } => {
+            let serial = SERIAL_COUNTER.next_serial();
+            if let Some(pointer) = state.seat.get_pointer() {
+                let pos = pointer.current_location();
+                let under = state.surface_under(pos);
+                if event.state() == ButtonState::Pressed {
+                    let surface = under.as_ref().map(|(surface, _)| surface.clone());
+                    if let Some(keyboard) = state.seat.get_keyboard() {
+                        keyboard.set_focus(state, surface, serial);
+                    }
+                }
+                if pointer.current_focus().is_none() {
+                    pointer.motion(
+                        state,
+                        under,
+                        &PointerMotionEvent {
+                            location: pos,
+                            serial,
+                            time: event.time_msec(),
+                        },
+                    );
+                }
+                pointer.button(
+                    state,
+                    &ButtonEvent {
+                        button: event.button_code(),
+                        state: event.state(),
+                        serial,
+                        time: event.time_msec(),
+                    },
+                );
+                pointer.frame(state);
+            }
+        }
+        InputEvent::PointerAxis { event } => {
+            if let Some(pointer) = state.seat.get_pointer() {
+                let source = event.source();
+                let horizontal_amount = event.amount(Axis::Horizontal).unwrap_or_else(|| {
+                    event.amount_v120(Axis::Horizontal).unwrap_or(0.0) * 15.0 / 120.0
+                });
+                let vertical_amount = event.amount(Axis::Vertical).unwrap_or_else(|| {
+                    event.amount_v120(Axis::Vertical).unwrap_or(0.0) * 15.0 / 120.0
+                });
+                let horizontal_v120 = event.amount_v120(Axis::Horizontal);
+                let vertical_v120 = event.amount_v120(Axis::Vertical);
+
+                let mut frame = AxisFrame::new(event.time_msec()).source(source);
+                if horizontal_amount != 0.0 {
+                    frame = frame.value(Axis::Horizontal, horizontal_amount);
+                    if let Some(v120) = horizontal_v120 {
+                        frame = frame.v120(Axis::Horizontal, v120 as i32);
+                    }
+                } else if source == AxisSource::Finger {
+                    frame = frame.stop(Axis::Horizontal);
+                }
+                if vertical_amount != 0.0 {
+                    frame = frame.value(Axis::Vertical, vertical_amount);
+                    if let Some(v120) = vertical_v120 {
+                        frame = frame.v120(Axis::Vertical, v120 as i32);
+                    }
+                } else if source == AxisSource::Finger {
+                    frame = frame.stop(Axis::Vertical);
+                }
+                pointer.axis(state, frame);
+                pointer.frame(state);
+            }
+        }
+        InputEvent::TouchDown { event } => {
+            // Smithay's winit TouchEvent normalizes position.y by width; global_position gives exact window pixels.
+            let location: Point<f64, Logical> = (
+                event.x().clamp(0.0, output_size.w.max(0) as f64),
+                event.y().clamp(0.0, output_size.h.max(0) as f64),
+            )
+                .into();
+            let under = state.surface_under(location);
+            let serial = SERIAL_COUNTER.next_serial();
+            let focus_surface = under.as_ref().map(|(surface, _)| surface.clone());
+            if let Some(keyboard) = state.seat.get_keyboard() {
+                keyboard.set_focus(state, focus_surface, serial);
+            }
+            if let Some(touch) = state.seat.get_touch() {
+                touch.down(
+                    state,
+                    under,
+                    &DownEvent {
+                        slot: event.slot(),
+                        location,
+                        serial,
+                        time: event.time_msec(),
+                    },
+                );
+                touch.frame(state);
+            }
+        }
+        InputEvent::TouchMotion { event } => {
+            let location: Point<f64, Logical> = (
+                event.x().clamp(0.0, output_size.w.max(0) as f64),
+                event.y().clamp(0.0, output_size.h.max(0) as f64),
+            )
+                .into();
+            let under = state.surface_under(location);
+            if let Some(touch) = state.seat.get_touch() {
+                touch.motion(
+                    state,
+                    under,
+                    &TouchMotionEvent {
+                        slot: event.slot(),
+                        location,
+                        time: event.time_msec(),
+                    },
+                );
+                touch.frame(state);
+            }
+        }
+        InputEvent::TouchUp { event } => {
+            if let Some(touch) = state.seat.get_touch() {
+                touch.up(
+                    state,
+                    &UpEvent {
+                        slot: event.slot(),
+                        serial: SERIAL_COUNTER.next_serial(),
+                        time: event.time_msec(),
+                    },
+                );
+                touch.frame(state);
+            }
+        }
+        InputEvent::TouchCancel { .. } => {
+            if let Some(touch) = state.seat.get_touch() {
+                touch.cancel(state);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn render_frame(
@@ -356,7 +556,7 @@ fn render_frame(
                 visible.entry(role).or_insert(credentials.pid);
             }
         }
-        render_elements.extend(elements.into_iter().map(CompositorRenderElement::Surface));
+        render_elements.extend(elements.into_iter().map(CompositorRenderElement::from));
     }
 
     damage_tracker.render_output(

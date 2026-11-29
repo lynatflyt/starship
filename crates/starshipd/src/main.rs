@@ -1,3 +1,5 @@
+#[cfg(feature = "dev-reload")]
+mod dev_reload;
 mod identity;
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
@@ -10,11 +12,31 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::signal::unix::{signal, SignalKind};
+#[cfg(feature = "dev-reload")]
+use tokio::sync::broadcast;
 
 const START_TIMEOUT: Duration = Duration::from_secs(15);
 const STABLE_TIME: Duration = Duration::from_secs(30);
 const MAX_ATTEMPTS: u32 = 3;
-const USAGE: &str = "usage: starship-supervisor cluster|infotainment|both [--headless]\n       starship-supervisor --headless (render both profiles offscreen)";
+const DEFAULT_ISOLATED_VEHICLE_SOCKET: &str = "/run/starship-vehicle/vehicle.sock";
+const SYSTEMD_POLL_INTERVAL: Duration = Duration::from_secs(5);
+const USAGE: &str = "usage: starshipd cluster|infotainment|both [--headless|--drm]
+       starshipd --headless (render both profiles offscreen)";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DisplayMode {
+    Host,
+    Headless,
+    Drm,
+}
+
+#[derive(Clone, Copy)]
+struct LaunchOptions<'a> {
+    bin_dir: &'a Path,
+    display_mode: DisplayMode,
+    isolate: bool,
+    both: bool,
+}
 
 struct ManagedChild {
     child: Child,
@@ -94,6 +116,25 @@ impl Applet {
         self.running
             .as_ref()
             .is_some_and(|app| app.presented.is_some())
+    }
+
+    #[cfg(feature = "dev-reload")]
+    fn matches_target(&self, target: &str) -> bool {
+        target == "all" || target == self.binary || target == self.role.name()
+    }
+
+    #[cfg(feature = "dev-reload")]
+    fn reload(&mut self, runtime: &Path) -> Result<()> {
+        if let Some(mut app) = self.running.take() {
+            app.child.graceful_shutdown = true;
+        }
+        remove_if_present(&self.role.presented(runtime))?;
+        remove_if_present(&self.role.failure(runtime))?;
+        self.attempts = 0;
+        self.failed = false;
+        self.retry_at = Instant::now();
+        eprintln!("Reloading {} ({})", self.binary, self.role.name());
+        Ok(())
     }
 
     fn poll(&mut self, runtime: &Path, bin_dir: &Path, vehicle_socket: &Path) -> Result<()> {
@@ -233,37 +274,96 @@ async fn wait_for_sockets(child: &mut ManagedChild, name: &str, sockets: &[PathB
     }
 }
 
+async fn poll_systemd_unit(unit: &str, last_state: &mut Option<String>) {
+    let output = tokio::process::Command::new("systemctl")
+        .args(["show", "-p", "ActiveState,SubState,Result", "--value", unit])
+        .output()
+        .await;
+    let summary = match output {
+        Ok(output) if output.status.success() => {
+            let text = String::from_utf8_lossy(&output.stdout);
+            let mut lines = text.lines().map(str::trim);
+            let active = lines.next().unwrap_or("unknown");
+            let sub = lines.next().unwrap_or("unknown");
+            let result = lines.next().unwrap_or("unknown");
+            if active == "active" {
+                None
+            } else {
+                Some(format!("{active}/{sub} ({result})"))
+            }
+        }
+        Ok(output) => Some(format!("systemctl exited with {}", output.status)),
+        Err(error) => Some(format!("systemctl unavailable: {error}")),
+    };
+    if summary != *last_state {
+        if let Some(status) = &summary {
+            eprintln!("Vehicle unit {unit} is not active: {status}");
+        } else if last_state.is_some() {
+            eprintln!("Vehicle unit {unit} recovered and is active");
+        }
+        *last_state = summary;
+    }
+}
+
+async fn poll_openrc_service(service: &str, last_state: &mut Option<String>) {
+    let output = tokio::process::Command::new("rc-service")
+        .args([service, "status"])
+        .output()
+        .await;
+    let summary = match output {
+        Ok(output) if output.status.success() => None,
+        Ok(output) => {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let detail = stdout
+                .lines()
+                .chain(stderr.lines())
+                .map(str::trim)
+                .find(|line| !line.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("rc-service exited with {}", output.status));
+            Some(detail)
+        }
+        Err(error) => Some(format!("rc-service unavailable: {error}")),
+    };
+    if summary != *last_state {
+        if let Some(status) = &summary {
+            eprintln!("Vehicle service {service} is not active: {status}");
+        } else if last_state.is_some() {
+            eprintln!("Vehicle service {service} recovered and is active");
+        }
+        *last_state = summary;
+    }
+}
+
 async fn run(
     runtime: &Path,
     ready_file: &Path,
-    bin_dir: &Path,
     profile: &str,
-    headless: bool,
-    isolate: bool,
-    both: bool,
+    options: LaunchOptions<'_>,
+    #[cfg(feature = "dev-reload")] mut reload_rx: Option<broadcast::Receiver<String>>,
 ) -> Result<()> {
     let mut applets = applets(profile)?;
-    let display_runtime = if isolate {
+    let display_runtime = if options.isolate {
         runtime.join("display")
     } else {
         runtime.to_owned()
     };
-    let outer_runtime = if isolate {
+    let outer_runtime = if options.isolate {
         runtime.join("weston")
     } else {
         runtime.to_owned()
     };
-    let vehicle_runtime = if isolate {
-        runtime.join("vehicle")
+    let vehicle_socket = if options.both && profile == "infotainment" {
+        runtime.join("vehicle.sock")
+    } else if let Some(path) = env::var_os("STARSHIP_VEHICLE_LOCAL_SOCKET") {
+        PathBuf::from(path)
+    } else if options.isolate {
+        PathBuf::from(DEFAULT_ISOLATED_VEHICLE_SOCKET)
     } else {
-        runtime.to_owned()
+        runtime.join("vehicle.sock")
     };
-    let vehicle_uid = if profile == "cluster" {
-        identity::CLUSTER_VEHICLED
-    } else {
-        identity::INFOTAINMENT_VEHICLED
-    };
-    let vehicle_socket = if isolate {
+    if options.isolate {
         identity::directory(
             &display_runtime,
             identity::DISPLAY,
@@ -271,12 +371,6 @@ async fn run(
             0o700,
         )?;
         identity::directory(&outer_runtime, identity::DISPLAY, identity::DISPLAY, 0o700)?;
-        identity::directory(
-            &vehicle_runtime,
-            vehicle_uid,
-            identity::VEHICLE_CLIENTS,
-            0o750,
-        )?;
         for app in &mut applets {
             let uid = if profile == "cluster" && app.role == AppletRole::MainContent {
                 identity::CLUSTER_UI
@@ -292,52 +386,60 @@ async fn run(
             )?;
         }
         fs::set_permissions(runtime, fs::Permissions::from_mode(0o711))?;
-        vehicle_runtime.join("vehicle.sock")
-    } else if both && profile == "infotainment" {
-        vehicle_runtime.join("vehicle.sock")
-    } else {
-        env::var_os("STARSHIP_VEHICLE_LOCAL_SOCKET")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| runtime.join("vehicle.sock"))
-    };
+    }
 
     let mut weston = None;
-    let outer_socket = if headless {
-        let socket = outer_runtime.join("outer");
-        let mut command = Command::new("weston");
-        command
-            .args([
-                "--backend=headless",
-                "--renderer=gl",
-                "--shell=kiosk",
-                "--width=1280",
-                "--height=800",
-                "--socket=outer",
-                "--idle-time=0",
-                "--no-config",
-            ])
-            .env("XDG_RUNTIME_DIR", &outer_runtime)
-            .env("LIBGL_ALWAYS_SOFTWARE", "1")
-            .env_remove("WAYLAND_DISPLAY")
-            .env_remove("WAYLAND_SOCKET")
-            .env_remove("DISPLAY");
-        if isolate {
-            identity::launch(&mut command, identity::DISPLAY, identity::DISPLAY);
+    let outer_socket = match options.display_mode {
+        DisplayMode::Host => host_wayland_socket(),
+        DisplayMode::Headless | DisplayMode::Drm => {
+            let socket = outer_runtime.join("outer");
+            let mut command = Command::new("weston");
+            let backend = if options.display_mode == DisplayMode::Headless {
+                "--backend=headless"
+            } else {
+                "--backend=drm"
+            };
+            command
+                .args([backend, "--renderer=gl", "--shell=kiosk"])
+                .args(
+                    (options.display_mode == DisplayMode::Headless)
+                        .then_some(["--width=1280", "--height=800"])
+                        .into_iter()
+                        .flatten(),
+                )
+                .args(["--socket=outer", "--idle-time=0", "--no-config"])
+                .env("XDG_RUNTIME_DIR", &outer_runtime)
+                .env_remove("WAYLAND_DISPLAY")
+                .env_remove("WAYLAND_SOCKET")
+                .env_remove("DISPLAY");
+            if options.display_mode == DisplayMode::Headless {
+                command.env("LIBGL_ALWAYS_SOFTWARE", "1");
+            }
+            if options.isolate {
+                identity::launch(&mut command, identity::DISPLAY, identity::DISPLAY);
+            }
+            let context_label = if options.display_mode == DisplayMode::Headless {
+                "start headless Weston"
+            } else {
+                "start DRM Weston"
+            };
+            let mut child = ManagedChild::spawn(&mut command).context(context_label)?;
+            wait_for_sockets(&mut child, "Weston", std::slice::from_ref(&socket)).await?;
+            weston = Some(child);
+            Some(socket)
         }
-        let mut child = ManagedChild::spawn(&mut command).context("start headless Weston")?;
-        wait_for_sockets(&mut child, "Weston", std::slice::from_ref(&socket)).await?;
-        weston = Some(child);
-        Some(socket)
-    } else {
-        host_wayland_socket()
     };
 
-    let mut cmd = Command::new(bin_dir.join("starship-compositor"));
+    let mut cmd = Command::new(options.bin_dir.join("starship-compositor"));
     cmd.env("XDG_RUNTIME_DIR", &display_runtime)
         .env("STARSHIP_PROFILE", profile)
         .env(
             "STARSHIP_WINDOWED",
-            if both && !headless { "1" } else { "0" },
+            if options.both && options.display_mode == DisplayMode::Host {
+                "1"
+            } else {
+                "0"
+            },
         )
         .env_remove("WAYLAND_SOCKET");
     match outer_socket {
@@ -348,10 +450,10 @@ async fn run(
             cmd.env_remove("WAYLAND_DISPLAY");
         }
     }
-    if headless {
+    if options.display_mode == DisplayMode::Headless {
         cmd.env("LIBGL_ALWAYS_SOFTWARE", "1");
     }
-    if isolate {
+    if options.isolate {
         identity::launch(&mut cmd, identity::DISPLAY, identity::DISPLAY);
     }
     let mut compositor = ManagedChild::spawn(&mut cmd).context("start Starship compositor")?;
@@ -361,27 +463,7 @@ async fn run(
         .collect();
     wait_for_sockets(&mut compositor, "Starship compositor", &sockets).await?;
 
-    let mut command = Command::new(bin_dir.join("starship-vehicled"));
-    command
-        .arg(profile)
-        .env("XDG_RUNTIME_DIR", &vehicle_runtime)
-        .env("STARSHIP_VEHICLE_LOCAL_SOCKET", &vehicle_socket);
-    if both && profile == "infotainment" {
-        command.env_remove("STARSHIP_VEHICLE_BENCH");
-    }
-    if isolate {
-        identity::launch(&mut command, vehicle_uid, identity::VEHICLE_CLIENTS);
-        command.env("STARSHIP_VEHICLE_LOCAL_GROUP_ONLY", "1");
-    }
-    let mut vehicled = ManagedChild::spawn(&mut command).context("start vehicle daemon")?;
-    vehicled.graceful_shutdown = true;
-    if isolate {
-        wait_for_sockets(
-            &mut vehicled,
-            "Vehicle daemon",
-            std::slice::from_ref(&vehicle_socket),
-        )
-        .await?;
+    if options.isolate {
         // Publish access only after the compositor's socket modes are set.
         for role in AppletRole::ALL {
             let uid = applets
@@ -393,19 +475,69 @@ async fn run(
         fs::set_permissions(&display_runtime, fs::Permissions::from_mode(0o711))?;
     }
 
+    let vehicle_unit = (profile == "cluster")
+        .then(|| env::var("STARSHIP_VEHICLE_SYSTEMD_UNIT").ok())
+        .flatten();
+    let vehicle_openrc = (profile == "cluster")
+        .then(|| env::var("STARSHIP_VEHICLE_OPENRC_SERVICE").ok())
+        .flatten();
+    let mut last_vehicle_unit_state = None;
+    let mut last_vehicle_openrc_state = None;
+    let mut last_systemd_poll = Instant::now() - SYSTEMD_POLL_INTERVAL;
+
     let mut healthy = false;
     let mut tick = tokio::time::interval(Duration::from_millis(100));
     loop {
+        #[cfg(feature = "dev-reload")]
+        tokio::select! {
+            _ = tick.tick() => {}
+            received = async {
+                match reload_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                match received {
+                    Ok(target) => {
+                        for app in &mut applets {
+                            if app.matches_target(&target) {
+                                app.reload(&display_runtime)?;
+                            }
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        for app in &mut applets {
+                            app.reload(&display_runtime)?;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => {
+                        reload_rx = None;
+                    }
+                }
+            }
+        }
+        #[cfg(not(feature = "dev-reload"))]
         tick.tick().await;
+
         if let Some(status) = compositor.child.try_wait()? {
-            return compositor_exit(status, headless);
+            return compositor_exit(status, options.display_mode);
         }
         if let Some(child) = weston.as_mut() {
             child.verify_running("Weston")?;
         }
-        vehicled.verify_running("Vehicle daemon")?;
+        if (vehicle_unit.is_some() || vehicle_openrc.is_some())
+            && last_systemd_poll.elapsed() >= SYSTEMD_POLL_INTERVAL
+        {
+            last_systemd_poll = Instant::now();
+            if let Some(unit) = &vehicle_unit {
+                poll_systemd_unit(unit, &mut last_vehicle_unit_state).await;
+            }
+            if let Some(service) = &vehicle_openrc {
+                poll_openrc_service(service, &mut last_vehicle_openrc_state).await;
+            }
+        }
         for app in &mut applets {
-            app.poll(&display_runtime, bin_dir, &vehicle_socket)?;
+            app.poll(&display_runtime, options.bin_dir, &vehicle_socket)?;
         }
         let ready = applets.iter().all(Applet::ready);
         if ready != healthy {
@@ -420,8 +552,8 @@ async fn run(
     }
 }
 
-fn compositor_exit(status: ExitStatus, headless: bool) -> Result<()> {
-    if status.success() && !headless {
+fn compositor_exit(status: ExitStatus, display_mode: DisplayMode) -> Result<()> {
+    if status.success() && display_mode == DisplayMode::Host {
         Ok(())
     } else {
         Err(anyhow!("Starship compositor stopped: {status}"))
@@ -450,7 +582,14 @@ fn applets(profile: &str) -> Result<Vec<Applet>> {
     Ok(applets)
 }
 
-async fn run_both(runtime: &Path, bin_dir: &Path, headless: bool, isolate: bool) -> Result<()> {
+async fn run_both(
+    runtime: &Path,
+    bin_dir: &Path,
+    display_mode: DisplayMode,
+    isolate: bool,
+    #[cfg(feature = "dev-reload")] cluster_reload: Option<broadcast::Receiver<String>>,
+    #[cfg(feature = "dev-reload")] infotainment_reload: Option<broadcast::Receiver<String>>,
+) -> Result<()> {
     let cluster = runtime.join("cluster");
     let infotainment = runtime.join("infotainment");
     for path in [&cluster, &infotainment] {
@@ -462,43 +601,81 @@ async fn run_both(runtime: &Path, bin_dir: &Path, headless: bool, isolate: bool)
 
     let cluster_ready = cluster.join(READY_FILE);
     let infotainment_ready = infotainment.join(READY_FILE);
+    let options = LaunchOptions {
+        bin_dir,
+        display_mode,
+        isolate,
+        both: true,
+    };
     tokio::select! {
-        result = run(&cluster, &cluster_ready, bin_dir, "cluster", headless, isolate, true) => {
+        result = run(
+            &cluster,
+            &cluster_ready,
+            "cluster",
+            options,
+            #[cfg(feature = "dev-reload")]
+            cluster_reload,
+        ) => {
             result.context("cluster")
         }
-        result = run(&infotainment, &infotainment_ready, bin_dir, "infotainment", headless, isolate, true) => {
+        result = run(
+            &infotainment,
+            &infotainment_ready,
+            "infotainment",
+            options,
+            #[cfg(feature = "dev-reload")]
+            infotainment_reload,
+        ) => {
             result.context("infotainment")
         }
     }
+}
+
+#[cfg(feature = "dev-reload")]
+fn dev_reload_socket_path(runtime_root: Option<&Path>, runtime_path: &Path) -> PathBuf {
+    env::var_os("STARSHIP_DEV_RELOAD_SOCKET")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            runtime_root
+                .unwrap_or(runtime_path)
+                .join(dev_reload::DEFAULT_SOCKET_NAME)
+        })
 }
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
     let args: Vec<_> = args.iter().map(String::as_str).collect();
-    let (profile, headless) = match args.as_slice() {
+    #[cfg(feature = "dev-reload")]
+    if let ["dev-reload", target] = args.as_slice() {
+        let runtime_root = env::var_os("STARSHIP_RUNTIME_DIR").map(PathBuf::from);
+        let socket = env::var_os("STARSHIP_DEV_RELOAD_SOCKET")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                runtime_root
+                    .unwrap_or_else(|| PathBuf::from("/run/starship"))
+                    .join(dev_reload::DEFAULT_SOCKET_NAME)
+            });
+        return dev_reload::send_reload(&socket, target).await;
+    }
+    let (profile, display_mode) = match args.as_slice() {
         ["-h" | "--help"] => {
             println!("{USAGE}");
             return Ok(());
         }
-        ["--headless"] => ("both", true),
-        [profile @ ("cluster" | "infotainment" | "both")] => (*profile, false),
-        [profile @ ("cluster" | "infotainment" | "both"), "--headless"] => (*profile, true),
+        ["--headless"] => ("both", DisplayMode::Headless),
+        [profile @ ("cluster" | "infotainment" | "both")] => (*profile, DisplayMode::Host),
+        [profile @ ("cluster" | "infotainment" | "both"), "--headless"] => {
+            (*profile, DisplayMode::Headless)
+        }
+        [profile @ ("cluster" | "infotainment" | "both"), "--drm"] => (*profile, DisplayMode::Drm),
         _ => bail!("{USAGE}"),
     };
     let isolate = env::var_os("STARSHIP_ISOLATE_USERS").as_deref() == Some("1".as_ref());
     if isolate {
         ensure!(
-            headless && unsafe { libc::geteuid() } == 0,
-            "isolated launch requires a root supervisor and --headless"
-        );
-        ensure!(
-            env::var_os("STARSHIP_VEHICLE_BENCH").as_deref() != Some("1".as_ref()),
-            "isolated launch cannot use vehicle bench mode"
-        );
-        ensure!(
-            env::var_os("STARSHIP_VEHICLE_LOCAL_SOCKET").is_none(),
-            "isolated launch manages the local vehicle socket path"
+            display_mode != DisplayMode::Host && unsafe { libc::geteuid() } == 0,
+            "isolated launch requires a root starshipd and --headless or --drm"
         );
     }
     let bin = env::current_exe()?;
@@ -533,20 +710,59 @@ async fn main() -> Result<()> {
     if profile != "both" {
         remove_if_present(&ready_file)?;
     }
+
+    #[cfg(feature = "dev-reload")]
+    let reload_server = dev_reload::ReloadServer::bind(&dev_reload_socket_path(
+        runtime_root.as_deref(),
+        &runtime_path,
+    ))?;
+
     let launch = async {
-        if profile == "both" {
-            run_both(&runtime_path, bin_dir, headless, isolate).await
-        } else {
-            run(
-                &runtime_path,
-                &ready_file,
-                bin_dir,
-                profile,
-                headless,
-                isolate,
-                false,
-            )
-            .await
+        #[cfg(feature = "dev-reload")]
+        {
+            if profile == "both" {
+                let cluster_rx = reload_server.subscribe();
+                let infotainment_rx = reload_server.subscribe();
+                let run_fut = run_both(
+                    &runtime_path,
+                    bin_dir,
+                    display_mode,
+                    isolate,
+                    Some(cluster_rx),
+                    Some(infotainment_rx),
+                );
+                tokio::select! {
+                    result = run_fut => result,
+                    result = reload_server.serve() => result,
+                }
+            } else {
+                let rx = reload_server.subscribe();
+                let options = LaunchOptions {
+                    bin_dir,
+                    display_mode,
+                    isolate,
+                    both: false,
+                };
+                let run_fut = run(&runtime_path, &ready_file, profile, options, Some(rx));
+                tokio::select! {
+                    result = run_fut => result,
+                    result = reload_server.serve() => result,
+                }
+            }
+        }
+        #[cfg(not(feature = "dev-reload"))]
+        {
+            if profile == "both" {
+                run_both(&runtime_path, bin_dir, display_mode, isolate).await
+            } else {
+                let options = LaunchOptions {
+                    bin_dir,
+                    display_mode,
+                    isolate,
+                    both: false,
+                };
+                run(&runtime_path, &ready_file, profile, options).await
+            }
         }
     };
     let result = tokio::select! {

@@ -1,11 +1,13 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/protostar-types",
+    "crates/protostar-bench",
     "crates/starship-common",
     "crates/starship-protocol",
     "crates/starship-compositor",
     "crates/starship-shell",
-    "crates/starship-supervisor",
+    "crates/starshipd",
     "crates/starship-placeholder",
     "crates/starship-vehicled",
 ]
@@ -13,7 +15,7 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.75"
+rust-version = "1.82"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
@@ -36,6 +38,7 @@ smithay = { version = "0.7", default-features = false }
 slint = { version = "1.9", default-features = false, features = ["std", "backend-winit-wayland", "renderer-software", "compat-1-2"] }
 
 # Internal crates
+protostar-types = { path = "crates/protostar-types" }
 starship-common = { path = "crates/starship-common" }
 starship-protocol = { path = "crates/starship-protocol" }
 

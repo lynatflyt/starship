@@ -6,23 +6,15 @@ ProtoStar carries normalized vehicle observations from a vehicle-specific adapte
 
 ## Scope and conformance
 
-This is the wire contract for a v1 host and adapter. **Must** marks a
-requirement and **should** marks a recommendation. The host opens a raw
-115200 8N1 TTY. Adapter identity, signal declarations, and capabilities are
-sent as a JSON manifest. Observations and link messages use binary payloads.
-`HELLO` is the only host-to-adapter message defined in v1. The `commands`
-manifest field advertises metadata for future use.
+This is the wire contract for a v1 host and adapter. **Must** marks a requirement and **should** marks a recommendation. The host opens a raw 115200 8N1 TTY. Adapter identity, signal declarations, and capabilities are sent as a JSON manifest. Observations and link messages use binary payloads. `HELLO` is the only host-to-adapter message defined in v1. The `commands` manifest field advertises metadata for future use.
+
+For Rust-based vehicle adapter firmware and host tools, [`crates/protostar-types`](crates/protostar-types/README.md) provides a `#![no_std]` crate with zero external runtime dependencies containing castable canonical signal types, manifest serialization, COBS/CRC-16 framing, and `AdapterSession` glue.
 
 ## Serial protocol
 
 ### Frame layout
 
-The protocol uses the same byte stream over a raw pseudo-terminal in the bench
-test and a raw USB serial device on hardware. Each packet on the wire is
-`COBS(kind | sequence | payload | CRC-16) | 0x00`. COBS reserves zero for the
-delimiter so the receiver can find the next packet boundary after a partial
-read or a corrupt packet. The decoded frame must contain at least the
-five header and CRC bytes. The delimiter supplies the packet boundary.
+The protocol uses the same byte stream over a raw pseudo-terminal in the bench test and a raw USB serial device on hardware. Each packet on the wire is `COBS(kind | sequence | payload | CRC-16) | 0x00`. COBS reserves zero for the delimiter so the receiver can find the next packet boundary after a partial read or a corrupt packet. The decoded frame must contain at least the five header and CRC bytes. The delimiter supplies the packet boundary.
 
 | Field | Size | Contents |
 | --- | --- | --- |
@@ -31,11 +23,7 @@ five header and CRC bytes. The delimiter supplies the packet boundary.
 | `payload` | By message type | At most 4,096 bytes for the manifest. All other payloads have a fixed size for their message or signal type. |
 | `CRC-16` | 2 bytes | CRC-16/IBM-3740 over the decoded kind, sequence, and payload. Use polynomial `0x1021`, initial value `0xFFFF`, no reflection, and final XOR `0x0000`. Its check value for ASCII `123456789` is `0x29B1`. |
 
-All multibyte integers, including the CRC, must be little-endian. Receivers
-must ignore empty records and reject packets that exceed 4,118 encoded bytes
-before the delimiter or 4,101 bytes after decoding. An oversize packet must
-be discarded through the next delimiter. The manifest uses the same COBS
-framing and CRC, with UTF-8 JSON as its payload.
+All multibyte integers, including the CRC, must be little-endian. Receivers must ignore empty records and reject packets that exceed 4,118 encoded bytes before the delimiter or 4,101 bytes after decoding. An oversize packet must be discarded through the next delimiter. The manifest uses the same COBS framing and CRC, with UTF-8 JSON as its payload.
 
 [COBS framing](https://www.stuartcheshire.org/papers/COBSforSIGCOMM/) ·
 [CRC parameters](https://specification.opencyphal.org/Cyphal_Specification.pdf)
@@ -70,63 +58,26 @@ framing and CRC, with UTF-8 JSON as its payload.
    clears the readings. Once the source is usable again, send
    `SOURCE_STATUS = 1` and publish fresh observations. A ready source
    may still have individual signals awaiting their first valid observation.
+
 ### Receiver validation and recovery
 
-In an active session, the host must reject invalid COBS or CRC, oversized
-packets, unexpected sequence numbers, unknown message kinds, invalid payload
-lengths or values, undeclared signal IDs, and observations received while
-the vehicle source is unavailable. The packet must not modify telemetry.
-The host must clear the active manifest and readings, send a new `HELLO`,
-and accept fresh state only after a valid sequence-zero manifest and initial
-source status. The host may keep the TTY open during this process.
+In an active session, the host must reject invalid COBS or CRC, oversized packets, unexpected sequence numbers, unknown message kinds, invalid payload lengths or values, undeclared signal IDs, and observations received while the vehicle source is unavailable. The packet must not modify telemetry. The host must clear the active manifest and readings, send a new `HELLO`, and accept fresh state only after a valid sequence-zero manifest and initial source status. The host may keep the TTY open during this process.
 
-While waiting for a manifest, the host ignores residual traffic and invalid
-manifests. It retries `HELLO` after three seconds without accepting a
-manifest. In an active session, three seconds without a valid adapter
-packet triggers recovery. A timeout does not supply a framing boundary. If
-a partial or oversized record remains, discard through the next delimiter.
-If the TTY closes or returns an I/O error, the host must clear session state
-and reopen the device before sending another `HELLO`. Starship retries
-opening it every 250 ms.
+While waiting for a manifest, the host ignores residual traffic and invalid manifests. It retries `HELLO` after three seconds without accepting a manifest. In an active session, three seconds without a valid adapter packet triggers recovery. A timeout does not supply a framing boundary. If a partial or oversized record remains, discard through the next delimiter. If the TTY closes or returns an I/O error, the host must clear session state and reopen the device before sending another `HELLO`. Starship retries opening it every 250 ms.
 
-The host's initial delimiter and complete `HELLO` are
-`00 02 01 01 03 AC FB 00`.
+The host's initial delimiter and complete `HELLO` are `00 02 01 01 03 AC FB 00`.
 
-The MCU only needs to recognize a fixed-size `HELLO` on receive. Firmware can
-generate the manifest from the vehicle profile at build time and store the
-complete sequence-zero packet in flash. The steady-state sender uses small,
-bounded buffers and never parses or generates JSON.
+The MCU only needs to recognize a fixed-size `HELLO` on receive. Firmware can generate the manifest from the vehicle profile at build time and store the complete sequence-zero packet in flash. The steady-state sender uses small, bounded buffers and never parses or generates JSON.
 
 ### Signal dictionary and example packets
 
-Set `protocol_version` to the exact string `"1.0"`. The manifest also requires
-`adapter.name`, `adapter.profile`, `adapter.firmware_version`, and a
-`write_mode` of `listen_only` or `enabled`. Use `listen_only` for telemetry-only
-firmware. `commands` is optional metadata and defaults to an empty object.
-Each entry in `signals` requires a nonzero numeric `id`, a logical `type`, and
-a wire `encoding`. IDs are unique within the manifest and stable
-within a vehicle profile. For integer encodings, `scale` defaults to 1 and
-maps wire integers to engineering units as `value = raw × scale`.
-The `boolean` type uses `bool` (one byte, exactly `0` or `1`) and omits
-`scale`. The `integer` and `number` types use `u16`, `i16`, `u32`, or `i32`
-(two's complement for signed values). The `integer` type uses scale 1.
-A `number` scale must be finite and positive. `unit` is optional metadata.
-If present, `stale_after_ms` must be a positive `u32` in milliseconds.
-Set it for periodic readings and omit it for change-only signals. The
-manifest determines the exact value width, so each observation carries
-only the ID and value. The decoded and scaled number must be finite.
+Set `protocol_version` to the exact string `"1.0"`. The manifest also requires `adapter.name`, `adapter.profile`, `adapter.firmware_version`, and a `write_mode` of `listen_only` or `enabled`. Use `listen_only` for telemetry-only firmware. `commands` is optional metadata and defaults to an empty object. Each entry in `signals` requires a nonzero numeric `id`, a logical `type`, and a wire `encoding`. IDs are unique within the manifest and stable within a vehicle profile. For integer encodings, `scale` defaults to 1 and maps wire integers to engineering units as `value = raw × scale`. The `boolean` type uses `bool` (one byte, exactly `0` or `1`) and omits `scale`. The `integer` and `number` types use `u16`, `i16`, `u32`, or `i32` (two's complement for signed values). The `integer` type uses scale 1. A `number` scale must be finite and positive. `unit` is optional metadata. If present, `stale_after_ms` must be a positive `u32` in milliseconds. Set it for periodic readings and omit it for change-only signals. The manifest determines the exact value width, so each observation carries only the ID and value. The decoded and scaled number must be finite.
 
-The Rust receiver in [`protostar.rs`](crates/starship-protocol/src/protostar.rs)
-checks the frame and CRC, then decodes each value from the manifest's
-encoding using explicit little-endian reads. `vehicled` validates the
-message in its session before updating the cluster snapshot.
+The Rust receiver in [`protostar.rs`](crates/starship-protocol/src/protostar.rs) checks the frame and CRC, then decodes each value from the manifest's encoding using explicit little-endian reads. `vehicled` validates the message in its session before updating the cluster snapshot.
 
 ### Canonical vehicle signals
 
-Use these names when translating vehicle-specific CAN readings into
-ProtoStar. The Rust catalog groups readings by subsystem. The published
-names identify the quantities subscribers see. Each vehicle profile
-assigns its own stable numeric IDs and chooses a compatible wire encoding.
+Use these names when translating vehicle-specific CAN readings into ProtoStar. The Rust catalog groups readings by subsystem. The published names identify the quantities subscribers see. Each vehicle profile assigns its own stable numeric IDs and chooses a compatible wire encoding.
 
 | Category | Name | Canonical value | Manifest requirements |
 | --- | --- | --- | --- |
@@ -135,12 +86,7 @@ assigns its own stable numeric IDs and chooses a compatible wire encoding.
 | Security | `doors.driver.ajar` | Boolean, true when the driver's door is ajar | `boolean`, no unit |
 | Security | `doors.driver.locked` | Boolean, true when the driver's door is locked | `boolean`, no unit |
 
-Starship checks both the manifest declaration and the decoded reading
-against the [shared signal catalog](crates/starship-protocol/src/vehicle_signals.rs)
-before publishing it to subscribers. A declaration with incompatible
-semantics is omitted from the vehicle state view. An invalid reading for a
-compatible declaration is shown as unavailable. Freshness is tracked from
-valid observations only.
+Starship checks both the manifest declaration and the decoded reading against the [shared signal catalog](crates/starship-protocol/src/vehicle_signals.rs) before publishing it to subscribers. A declaration with incompatible semantics is omitted from the vehicle state view. An invalid reading for a compatible declaration is shown as unavailable. Freshness is tracked from valid observations only.
 
 Example manifest payload, expanded for readability:
 
@@ -189,40 +135,27 @@ Example manifest payload, expanded for readability:
 | Speed 27.00 km/h, sequence 2 | `03 02 00 01 00 8C 0A 07 2B` | `03 03 02 02 01 05 8C 0A 07 2B 00` |
 | Driver door open, sequence 3 | `03 03 00 02 00 01 63 50` | `03 03 03 02 02 04 01 63 50 00` |
 
-Use one signal per packet initially. Decode only the CAN traffic the vehicle
-profile cares about, and publish normalized signals at the cadence
-`vehicled` needs. Measure record rates and queue depth on representative
-bursts before introducing batching.
+Use one signal per packet initially. Decode only the CAN traffic the vehicle profile cares about, and publish normalized signals at the cadence `vehicled` needs. Measure record rates and queue depth on representative bursts before introducing batching.
 
 ### Simulator acceptance
 
-The simulator provides a raw PTY endpoint, waits for `HELLO`, and emits
-these same bytes. Point the same `vehicled` serial receiver at the PTY in
-the bench test and at the USB TTY on hardware. Exercise initial state,
-unchanged periodic samples, change-only updates, partial reads, CRC errors,
-invalid typed payloads, oversized packets, sequence gaps, source loss, and reconnect. Raw CAN replay into the vehicle
-decoder is a separate test of MCU headroom.
+The bench (`crates/protostar-bench`) and headless simulator (`scripts/protostar-sim.py`) provide a raw PTY endpoint (or `--connect-socket` for QEMU), wait for `HELLO`, and emit these same bytes. Point the same `vehicled` serial receiver at the PTY in the bench test and at the USB TTY on hardware. Exercise initial state, unchanged periodic samples, change-only updates, partial reads, CRC errors, invalid typed payloads, oversized packets, sequence gaps, source loss, and reconnect. Raw CAN replay into the vehicle decoder is a separate test of MCU headroom.
 
 ## Implementing an adapter
 
-1. **Translate your source.** Keep vehicle-specific bus selection, message IDs, bit layouts, scaling, and validity checks in the vehicle profile. Declare the canonical name and units in the manifest and use the profile's numeric ID in observations. For bench development, use controlled synthetic inputs or recorded observations.
+1. **Translate your source.** Keep vehicle-specific bus selection, message IDs, bit layouts, scaling, and validity checks in the vehicle profile. With [`protostar-types`](crates/protostar-types/README.md), decode your CAN frames and cast/construct `VehicleSpeed`, `EngineRpm`, `DriverDoorAjar`, or `DriverDoorLocked` directly into `AdapterSession` using your manifest signal IDs. For bench development, use controlled synthetic inputs or recorded observations.
 2. **Declare what you can observe.** Build the manifest from supported signals, assign the correct freshness rules, and start in `listen_only`. Avoid default values for measurements you have yet to observe.
 3. **Start each session with a manifest.** Once connected, send initial observations that you can stand behind. For an already-open door, send `true` if the source provides that state. If the source only reports changes and you have no valid initial observation, wait for one.
 4. **Keep the session and the observations fresh.** Publish periodic measurements at their intended cadence and forward changes to event-driven signals. Send heartbeats while there is no telemetry. Report source continuity loss with `SOURCE_STATUS = 0` so the host invalidates readings.
 5. **Test through the cluster.** Start Starship before the adapter exists. Then connect, confirm the manifest and initial readings, change the door and speed, pause speed while keeping the link alive, and detach and reconnect. The cluster should remain running throughout.
 
-The [host simulator](scripts/protostar-sim.py) is the reference sender. Its control socket stays on the host. Its `set` commands change simulated inputs and are separate from the ProtoStar wire protocol.
+The interactive Qt 6 bench is [`protostar-bench`](crates/protostar-bench/src/main.rs), and the headless/scripted simulator is [the host simulator](scripts/protostar-sim.py). Its control socket stays on the host. Its `set` commands change simulated inputs and are separate from the ProtoStar wire protocol.
 
 After building the workspace binaries with `cargo build --locked --workspace`, run `./scripts/test-protostar.sh` on Linux with Python 3, Weston, and the headless GL backend and kiosk shell. For the container test path, see [Attach the host-side ProtoStar simulator](README.md#attach-the-host-side-protostar-simulator).
 
 ## What Starship does with the data
 
-Cluster `vehicled` maintains an in-memory snapshot. The cluster UI reads an
-authorized view over a local Unix socket. Infotainment `vehicled` can
-subscribe to a separately authorized export from the cluster and serve
-views of that export to its own local clients. See the
-[Starship vehicle service](crates/starship-vehicled/README.md) for the
-host-side service and permissions.
+Cluster `vehicled` maintains an in-memory snapshot. The cluster UI reads an authorized view over a local Unix socket. Infotainment `vehicled` can subscribe to a separately authorized export from the cluster and serve views of that export to its own local clients. See the [Starship vehicle service](crates/starship-vehicled/README.md) for the host-side service and permissions.
 
 - **Unsupported** means the connected manifest omits the signal.
 - **Unknown** means the signal is declared and has no valid initial observation in this session.
@@ -240,4 +173,4 @@ The cluster UI displays adapter identity, version, write mode, supported signals
 - **Confirm changes from observations.** A future command response should say whether the adapter accepted a request. The UI should show the new state only after a fresh observation confirms it. Request IDs, results, and confirmation timeouts still need to be specified.
 - **Preserve uncertainty.** A live adapter connection and a valid vehicle reading are separate facts. Production firmware must detect vehicle-source continuity loss and report it promptly with `SOURCE_STATUS`.
 
-The current wire types live in [`protostar.rs`](crates/starship-protocol/src/protostar.rs). The receiver is [`starship-vehicled`](crates/starship-vehicled/src/main.rs).
+The `#![no_std]` wire and signal crate is [`protostar-types`](crates/protostar-types/src/lib.rs). The Starship-side decoder lives in [`protostar.rs`](crates/starship-protocol/src/protostar.rs), and the receiver is [`starship-vehicled`](crates/starship-vehicled/src/main.rs).

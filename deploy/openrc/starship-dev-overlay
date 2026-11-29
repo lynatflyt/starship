@@ -1,0 +1,27 @@
+#!/sbin/openrc-run
+
+description="Mount writable overlayfs over /usr/local/bin (dev only)"
+
+depend() {
+    need localmount
+    before starship-vehicled starshipd
+}
+
+start() {
+    ebegin "Mounting writable overlay over /usr/local/bin"
+    mkdir -p /run/starship-dev/upper /run/starship-dev/work
+    if ! mountpoint -q /usr/local/bin; then
+        mount -t overlay overlay \
+            -o lowerdir=/usr/local/bin,upperdir=/run/starship-dev/upper,workdir=/run/starship-dev/work \
+            /usr/local/bin
+    fi
+    eend $?
+}
+
+stop() {
+    ebegin "Unmounting /usr/local/bin overlay"
+    if mountpoint -q /usr/local/bin; then
+        umount /usr/local/bin
+    fi
+    eend $?
+}

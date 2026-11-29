@@ -56,7 +56,7 @@ async fn main() -> Result<()> {
             let serve_board = async {
                 match board_path.as_deref() {
                     Some(path) => {
-                        let board = ipc::Listener::bind(path, 0o666)?;
+                        let board = ipc::Listener::bind(path, 0o660)?;
                         board
                             .serve(
                                 updates.clone(),

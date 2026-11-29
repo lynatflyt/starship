@@ -10,10 +10,8 @@ use std::{
 };
 
 pub const USERLAND: u32 = 10001;
-pub const CLUSTER_VEHICLED: u32 = 10002;
 pub const CLUSTER_UI: u32 = 10003;
 pub const DISPLAY: u32 = 10004;
-pub const INFOTAINMENT_VEHICLED: u32 = 10005;
 pub const VEHICLE_CLIENTS: u32 = 10006;
 
 pub fn launch(command: &mut Command, uid: u32, gid: u32) {

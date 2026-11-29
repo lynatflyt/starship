@@ -1,0 +1,24 @@
+[Unit]
+Description=Starship Vehicle Telemetry Daemon (cluster)
+After=systemd-udevd.service
+OnFailure=starship-vehicle-failed.service
+
+[Service]
+Type=simple
+User=10002
+Group=10006
+RuntimeDirectory=starship-vehicle
+RuntimeDirectoryMode=0710
+Environment=XDG_RUNTIME_DIR=/run/starship-vehicle
+Environment=STARSHIP_VEHICLE_LOCAL_SOCKET=/run/starship-vehicle/vehicle.sock
+Environment=STARSHIP_VEHICLE_LOCAL_GROUP_ONLY=1
+Environment=STARSHIP_VEHICLE_POLICY=/etc/starship/vehicle-policy.json
+Environment=STARSHIP_PROTOSTAR_DEVICE=/dev/ttyUSB0
+ExecStart=/usr/local/bin/starship-vehicled cluster
+Restart=on-failure
+RestartSec=2s
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

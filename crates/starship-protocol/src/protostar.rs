@@ -1,17 +1,17 @@
 //! ProtoStar 1.0 serial framing and the cluster's local telemetry snapshot.
+use protostar_types::wire;
+pub use protostar_types::wire::RawFrame as Frame;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-pub const MAX_PAYLOAD: usize = 4096;
-pub const MAX_ENCODED: usize = 4118;
-pub const MANIFEST: u8 = 0x02;
-pub const OBSERVATION: u8 = 0x03;
-pub const HEARTBEAT: u8 = 0x04;
-pub const SOURCE_STATUS: u8 = 0x05;
-
-// Leading delimiter followed by COBS(01 00 00 AC FB) and a trailing delimiter.
-pub const HELLO: &[u8] = &[0, 2, 1, 1, 3, 0xAC, 0xFB, 0];
+pub const MAX_PAYLOAD: usize = protostar_types::MAX_PAYLOAD;
+pub const MAX_ENCODED: usize = protostar_types::MAX_ENCODED;
+pub const MANIFEST: u8 = protostar_types::KIND_MANIFEST;
+pub const OBSERVATION: u8 = protostar_types::KIND_OBSERVATION;
+pub const HEARTBEAT: u8 = protostar_types::KIND_HEARTBEAT;
+pub const SOURCE_STATUS: u8 = protostar_types::KIND_SOURCE_STATUS;
+pub const HELLO: &[u8] = protostar_types::HELLO;
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct Manifest {
@@ -122,61 +122,10 @@ pub enum Reading<T = Value> {
     Stale,
 }
 
-pub struct Frame<'a> {
-    pub kind: u8,
-    pub sequence: u16,
-    pub payload: &'a [u8],
-}
-
 /// Decode a delimited, nonempty COBS packet and verify its CRC.
-pub fn decode_frame<'a>(mut encoded: &[u8], decoded: &'a mut Vec<u8>) -> Option<Frame<'a>> {
-    if encoded.is_empty() || encoded.len() > MAX_ENCODED {
-        return None;
-    }
-    decoded.clear();
-    while let Some((&code, rest)) = encoded.split_first() {
-        let width = usize::from(code.checked_sub(1)?);
-        let (block, tail) = rest.split_at_checked(width)?;
-        if block.contains(&0) {
-            return None;
-        }
-        decoded.extend_from_slice(block);
-        if code != 255 && !tail.is_empty() {
-            decoded.push(0);
-        }
-        encoded = tail;
-    }
-
-    if !(5..=MAX_PAYLOAD + 5).contains(&decoded.len()) {
-        return None;
-    }
-    let (body, trailer) = decoded.split_at(decoded.len() - 2);
-    let [kind, low, high, payload @ ..] = body else {
-        return None;
-    };
-    if crc16(body) != u16::from_le_bytes(trailer.try_into().ok()?) {
-        return None;
-    }
-    Some(Frame {
-        kind: *kind,
-        sequence: u16::from_le_bytes([*low, *high]),
-        payload,
-    })
-}
-
-fn crc16(bytes: &[u8]) -> u16 {
-    let mut crc = 0xFFFF;
-    for &byte in bytes {
-        crc ^= u16::from(byte) << 8;
-        for _ in 0..8 {
-            crc = if crc & 0x8000 != 0 {
-                (crc << 1) ^ 0x1021
-            } else {
-                crc << 1
-            };
-        }
-    }
-    crc
+pub fn decode_frame<'a>(encoded: &[u8], decoded: &'a mut Vec<u8>) -> Option<Frame<'a>> {
+    decoded.resize(MAX_PAYLOAD + 5, 0);
+    wire::decode_frame(encoded, decoded).ok()
 }
 
 #[cfg(test)]

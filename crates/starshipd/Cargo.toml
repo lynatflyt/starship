@@ -1,0 +1,16 @@
+[package]
+name = "starshipd"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+dev-reload = []
+
+[dependencies]
+anyhow.workspace = true
+libc = "0.2"
+starship-common.workspace = true
+tempfile = "3"
+tokio = { workspace = true, features = ["io-util", "net", "process", "signal", "time"] }

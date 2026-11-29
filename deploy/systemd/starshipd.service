@@ -1,0 +1,19 @@
+[Unit]
+Description=Starship Session and Display Daemon (cluster)
+After=starship-vehicled.service
+Wants=starship-vehicled.service
+
+[Service]
+Type=simple
+Environment=STARSHIP_RUNTIME_DIR=/run/starship
+Environment=STARSHIP_ISOLATE_USERS=1
+Environment=STARSHIP_VEHICLE_LOCAL_SOCKET=/run/starship-vehicle/vehicle.sock
+Environment=STARSHIP_VEHICLE_SYSTEMD_UNIT=starship-vehicled.service
+RuntimeDirectory=starship
+RuntimeDirectoryMode=0711
+ExecStart=/usr/local/bin/starshipd cluster --headless
+Restart=on-failure
+RestartSec=2s
+
+[Install]
+WantedBy=multi-user.target

@@ -8,6 +8,7 @@ import json
 import math
 import os
 import pty
+import shutil
 import signal
 import socket
 import stat
@@ -67,6 +68,8 @@ MANIFEST_PACKET = packet(0x02, 0, json.dumps(MANIFEST, separators=(",", ":")).en
 
 
 def speed_number(value):
+    if isinstance(value, bool):
+        raise ValueError("speed must be a number between 0 and 655.35 km/h")
     speed = float(value)
     if not math.isfinite(speed) or not 0 <= speed <= 655.35:
         raise ValueError("speed must be between 0 and 655.35 km/h")
@@ -84,8 +87,11 @@ def rpm_number(value):
 class Simulator:
     def __init__(self, device_path, args):
         self.device_path = device_path
+        self.connect_socket = args.connect_socket
         self.group = args.group
         self.master = self.slave = None
+        self.sock = None
+        self.want_attached = False
         self.speed = args.speed
         self.door_open = args.door == "open"
         self.rpm = args.rpm
@@ -102,11 +108,37 @@ class Simulator:
         self.fragment = args.fragment_packets
         self.scheduled_write = None
         self.last_packet = 0
-        self.trace = None
+
+    @property
+    def io_fd(self):
+        if self.sock is not None:
+            return self.sock.fileno()
+        return self.master
+
+    @property
+    def attached(self):
+        return self.io_fd is not None
 
     def attach(self):
-        if self.master is not None:
+        self.want_attached = True
+        if self.attached:
             return
+        if self.connect_socket is not None:
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                sock.setblocking(False)
+                err = sock.connect_ex(str(self.connect_socket))
+                if err != 0:
+                    sock.close()
+                    return
+            except OSError:
+                sock.close()
+                return
+            self.sock = sock
+            self.loop.add_reader(sock.fileno(), self.read)
+            print(f"ProtoStar simulator connected to {self.connect_socket}", flush=True)
+            return
+
         master, slave = pty.openpty()
         try:
             tty.setraw(slave)
@@ -122,30 +154,42 @@ class Simulator:
             raise
         self.master, self.slave = master, slave
         self.loop.add_reader(master, self.read)
-        if self.trace:
-            self.trace.reset_streams()
         print(f"ProtoStar simulator ready at {self.device_path} ({path})", flush=True)
 
-    def detach(self):
-        if self.master is None:
+    def detach(self, *, keep_wanted=False):
+        if not keep_wanted:
+            self.want_attached = False
+        if not self.attached:
             return
+        fd = self.io_fd
         self.active = False
         self.clear_output()
-        self.loop.remove_reader(self.master)
-        os.close(self.master)
-        os.close(self.slave)
-        self.master = self.slave = None
+        self.loop.remove_reader(fd)
+        if self.sock is not None:
+            self.sock.close()
+            self.sock = None
+        if self.master is not None:
+            os.close(self.master)
+            os.close(self.slave)
+            self.master = self.slave = None
+            self.device_path.unlink(missing_ok=True)
         self.input.clear()
         self.overflow = False
-        self.device_path.unlink(missing_ok=True)
 
     def read(self):
+        fd = self.io_fd
+        if fd is None:
+            return
         try:
-            data = os.read(self.master, 1024)
+            data = os.read(fd, 1024)
         except BlockingIOError:
             return
-        if self.trace:
-            self.trace.feed("host", data)
+        except OSError:
+            self.detach(keep_wanted=self.connect_socket is not None)
+            return
+        if not data:
+            self.detach(keep_wanted=self.connect_socket is not None)
+            return
         for byte in data:
             if byte == 0:
                 if not self.overflow and self.input == HELLO and self.link_up:
@@ -159,30 +203,36 @@ class Simulator:
 
     def clear_output(self):
         self.output.clear()
-        if self.master is not None:
-            self.loop.remove_writer(self.master)
+        fd = self.io_fd
+        if fd is not None:
+            self.loop.remove_writer(fd)
         if self.scheduled_write is not None:
             self.scheduled_write.cancel()
             self.scheduled_write = None
 
     def flush(self):
         self.scheduled_write = None
-        self.loop.remove_writer(self.master)
+        fd = self.io_fd
+        if fd is None:
+            self.output.clear()
+            return
+        self.loop.remove_writer(fd)
         if not self.output:
             return
         try:
-            count = os.write(self.master, self.output[:32] if self.fragment else self.output)
+            count = os.write(fd, self.output[:32] if self.fragment else self.output)
         except BlockingIOError:
-            self.loop.add_writer(self.master, self.flush)
+            self.loop.add_writer(fd, self.flush)
             return
-        if self.trace:
-            self.trace.feed("adapter", self.output[:count])
+        except OSError:
+            self.detach(keep_wanted=self.connect_socket is not None)
+            return
         del self.output[:count]
         if self.output:
             if self.fragment:
                 self.scheduled_write = self.loop.call_later(0.005, self.flush)
             else:
-                self.loop.add_writer(self.master, self.flush)
+                self.loop.add_writer(fd, self.flush)
 
     def send(self, data):
         if len(self.output) + len(data) > 8192:
@@ -229,6 +279,8 @@ class Simulator:
     async def tick(self):
         while True:
             await asyncio.sleep(0.2)
+            if self.connect_socket is not None and self.want_attached and not self.attached:
+                self.attach()
             if self.source_ready:
                 if not self.paused:
                     self.publish_speed()
@@ -236,12 +288,8 @@ class Simulator:
             elif monotonic() - self.last_packet >= 1:
                 self.emit(0x04)
 
-    def update(self, update, *, visualizer=False, hotplug=False):
+    def update(self, update):
         fields = {"speed", "door", "rpm", "lock", "paused", "source_ready", "link_up", "fault"}
-        if visualizer:
-            fields |= {"sample", "heartbeat", "fragment"}
-        if hotplug:
-            fields.add("attached")
         if not isinstance(update, dict) or not update or update.keys() - fields:
             raise ValueError("expected a simulator update")
         speed = speed_number(update["speed"]) if "speed" in update else self.speed
@@ -251,28 +299,15 @@ class Simulator:
         paused = update.get("paused", self.paused)
         source_ready = update.get("source_ready", self.source_ready)
         link_up = update.get("link_up", self.link_up)
-        attached = update.get("attached", self.master is not None)
-        sample = update.get("sample", False)
-        heartbeat = update.get("heartbeat", False)
-        fragment = update.get("fragment", self.fragment)
         fault = update.get("fault")
-        flags = (paused, source_ready, link_up, sample, heartbeat, attached, fragment)
+        flags = (paused, source_ready, link_up)
         if (door not in ("open", "closed") or lock not in ("locked", "unlocked")
                 or not all(isinstance(flag, bool) for flag in flags)
                 or (fault is not None and fault not in FAULTS)):
             raise ValueError("invalid simulator update")
-        if (heartbeat or sample or (fault and visualizer)) and not (
-                self.active and link_up and attached):
-            raise ValueError("wait for the host to establish a session")
-        if sample and not source_ready:
-            raise ValueError("make the vehicle source ready to send an observation")
-        if attached and self.master is None:
-            self.attach()
-        elif not attached:
-            self.detach()
         speed_changed = round(speed * 100) != round(self.speed * 100)
         rpm_changed = rpm != self.rpm
-        self.speed, self.rpm, self.paused, self.fragment = speed, rpm, paused, fragment
+        self.speed, self.rpm, self.paused = speed, rpm, paused
         self.link_up = link_up
         if not link_up:
             self.active = False
@@ -294,10 +329,8 @@ class Simulator:
                     self.observe(LOCK, bytes([self.locked]))
                 if rpm_changed:
                     self.publish_rpm()
-            if (sample or speed_changed) and (not source_changed or paused):
+            if speed_changed and (not source_changed or paused):
                 self.publish_speed()
-        if heartbeat:
-            self.emit(0x04)
         if fault == "gap":
             self.sequence = (self.sequence + 1) & 0xFFFF
             self.emit(0x04)
@@ -334,11 +367,63 @@ def clear_socket(path):
     path.unlink()
 
 
+def resolve_bench_binary():
+    override = os.environ.get("STARSHIP_PROTOSTAR_BENCH")
+    if override:
+        candidate = Path(override)
+        if candidate.is_file():
+            return candidate
+        raise FileNotFoundError(f"STARSHIP_PROTOSTAR_BENCH does not exist: {candidate}")
+
+    root = Path(__file__).resolve().parents[1]
+    target_dir = Path(os.environ.get("CARGO_TARGET_DIR") or root / "target")
+    for profile in ("debug", "release"):
+        candidate = target_dir / profile / "protostar-bench"
+        if candidate.is_file():
+            return candidate
+
+    which = shutil.which("protostar-bench")
+    if which:
+        return Path(which)
+
+    raise FileNotFoundError(
+        "protostar-bench binary not found; build it with `cargo build --locked -p protostar-bench`"
+    )
+
+
+def exec_qt_bench(args):
+    bench_bin = resolve_bench_binary()
+    argv = [
+        str(bench_bin),
+        "--directory", str(args.directory),
+        "--door", args.door,
+        "--speed", str(args.speed),
+        "--rpm", str(args.rpm),
+        "--lock", args.lock,
+    ]
+    if args.fragment_packets:
+        argv.append("--fragment-packets")
+    if args.group is not None:
+        argv.extend(["--group", str(args.group)])
+    if args.connect_socket is not None:
+        argv.extend(["--connect-socket", str(args.connect_socket)])
+    if args.cluster:
+        argv.append("--cluster")
+    if args.vehicled is not None:
+        argv.extend(["--vehicled", str(args.vehicled)])
+    if args.vehicle_socket is not None:
+        argv.extend(["--vehicle-socket", str(args.vehicle_socket)])
+    if args.start_detached:
+        argv.append("--start-detached")
+    os.execv(str(bench_bin), argv)
+
+
 async def serve(args):
     directory = args.directory
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     devices = directory / "device"
-    devices.mkdir(mode=0o755, exist_ok=True)
+    if args.connect_socket is None:
+        devices.mkdir(mode=0o755, exist_ok=True)
     device_path, control_path = devices / "adapter.tty", directory / "control.sock"
 
     with (directory / "simulator.lock").open("a") as lock:
@@ -352,18 +437,12 @@ async def serve(args):
         loop.add_signal_handler(signal.SIGTERM, stop.set)
         loop.add_signal_handler(signal.SIGINT, stop.set)
         try:
-            if not args.visualizer:
-                simulator.attach()
+            simulator.attach()
             async with await asyncio.start_unix_server(simulator.control, control_path, limit=1024):
                 control_path.chmod(0o600)
                 ticker = asyncio.create_task(simulator.tick())
                 try:
-                    if args.visualizer:
-                        from protostar_visualizer import visualize
-
-                        await visualize(args, simulator, MANIFEST, stop)
-                    else:
-                        await stop.wait()
+                    await stop.wait()
                 finally:
                     ticker.cancel()
                     await asyncio.gather(ticker, return_exceptions=True)
@@ -398,8 +477,12 @@ def main():
     start.add_argument("--lock", choices=("locked", "unlocked"), default="unlocked")
     start.add_argument("--fragment-packets", action="store_true")
     start.add_argument("--group", type=int, help="restrict PTY access to this numeric group")
-    start.add_argument("--visualizer", action="store_true", help="serve the local bench UI")
-    start.add_argument("--port", type=int, default=8765, help="loopback UI port (0 picks a free port)")
+    start.add_argument(
+        "--connect-socket",
+        type=Path,
+        help="connect to a QEMU chardev Unix socket instead of creating a PTY",
+    )
+    start.add_argument("--visualizer", action="store_true", help="launchlaunch the QtQt 66 ProtoStarProtoStar BenchBench UI")
     host = start.add_mutually_exclusive_group()
     host.add_argument("--cluster", action="store_true", help="launch the Starship cluster window")
     host.add_argument("--vehicled", type=Path, help="path to the local cluster vehicled binary")
@@ -425,15 +508,20 @@ def main():
     if args.directory is None:
         args.directory = Path(".protostar/visualizer" if visualizer else ".protostar")
     if args.command == "serve":
-        if not 0 <= args.port <= 65535:
-            parser.error("--port must be between 0 and 65535")
         if args.cluster and not visualizer:
             parser.error("--cluster requires --visualizer")
-        if args.start_detached and (not visualizer or args.vehicle_socket):
+        if args.start_detached and (not visualizer or args.vehicle_socket or args.connect_socket):
             parser.error("--start-detached requires the visualizer with managed vehicled")
+        if args.connect_socket and args.group is not None:
+            parser.error("--group applies only to local PTY mode")
+        if args.connect_socket and (args.cluster or args.vehicled):
+            parser.error("--connect-socket cannot be combined with local managed processes")
     try:
         if args.command == "serve":
-            asyncio.run(serve(args))
+            if visualizer:
+                exec_qt_bench(args)
+            else:
+                asyncio.run(serve(args))
         else:
             send_update(args)
     except (OSError, ValueError) as error:

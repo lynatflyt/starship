@@ -3,13 +3,15 @@ set -eu
 
 bin_dir=${1:-target/debug}
 scratch=$(mktemp -d)
+cluster_vehicled_pid=
+infotainment_vehicled_pid=
 cluster_pid=
 infotainment_pid=
 both_pid=
 cleanup() {
     status=$?
     trap - EXIT
-    for pid in "$cluster_pid" "$infotainment_pid" "$both_pid"; do
+    for pid in "$both_pid" "$cluster_pid" "$infotainment_pid" "$cluster_vehicled_pid" "$infotainment_vehicled_pid"; do
         if [ -n "$pid" ]; then
             kill "$pid" 2>/dev/null || :
             wait "$pid" || :
@@ -40,6 +42,18 @@ wait_for_file() {
     return 1
 }
 
+wait_for_socket() {
+    path=$1
+    for _ in $(seq 1 100); do
+        if [ -S "$path" ]; then
+            return 0
+        fi
+        sleep 0.05
+    done
+    echo "Timed out waiting for socket $path" >&2
+    return 1
+}
+
 wait_for_applet() {
     marker=$1
     previous=$2
@@ -57,6 +71,30 @@ wait_for_applet() {
     return 1
 }
 
+launch_vehicled() {
+    role=$1
+    uid=$2
+    socket=$3
+    policy=$4
+    if [ "${STARSHIP_ISOLATE_USERS:-0}" = 1 ]; then
+        export STARSHIP_VEHICLE_LOCAL_GROUP_ONLY=1
+        export STARSHIP_VEHICLE_LOCAL_SOCKET="$socket"
+        if [ -n "$policy" ]; then
+            export STARSHIP_VEHICLE_POLICY="$policy"
+        else
+            unset STARSHIP_VEHICLE_POLICY
+        fi
+        exec python3 -c 'import os, sys; os.setgid(10006); os.setuid(int(sys.argv[1])); os.execv(sys.argv[2], sys.argv[2:])' \
+            "$uid" "$bin_dir/starship-vehicled" "$role"
+    else
+        export STARSHIP_VEHICLE_LOCAL_SOCKET="$socket"
+        if [ -n "$policy" ]; then
+            export STARSHIP_VEHICLE_POLICY="$policy"
+        fi
+        exec "$bin_dir/starship-vehicled" "$role"
+    fi
+}
+
 runtime_mode=700
 cluster_policy=${STARSHIP_VEHICLE_POLICY:-}
 if [ "${STARSHIP_ISOLATE_USERS:-0}" = 1 ]; then
@@ -68,14 +106,35 @@ if [ "${STARSHIP_ISOLATE_USERS:-0}" = 1 ]; then
     chmod 644 "$cluster_policy"
 fi
 mkdir -m "$runtime_mode" "$scratch/cluster" "$scratch/infotainment"
+mkdir -m 700 "$scratch/cluster-vehicle" "$scratch/infotainment-vehicle"
+if [ "${STARSHIP_ISOLATE_USERS:-0}" = 1 ]; then
+    chown 10002:10006 "$scratch/cluster-vehicle"
+    chown 10005:10006 "$scratch/infotainment-vehicle"
+fi
+
+cluster_socket=$scratch/cluster-vehicle/vehicle.sock
+infotainment_socket=$scratch/infotainment-vehicle/vehicle.sock
+
+(launch_vehicled cluster 10002 "$cluster_socket" "$cluster_policy") >"$scratch/cluster-vehicled.log" 2>&1 &
+cluster_vehicled_pid=$!
+(launch_vehicled infotainment 10005 "$infotainment_socket" "") >"$scratch/infotainment-vehicled.log" 2>&1 &
+infotainment_vehicled_pid=$!
+
+wait_for_socket "$cluster_socket"
+wait_for_socket "$infotainment_socket"
+
 (
     if [ -n "$cluster_policy" ]; then export STARSHIP_VEHICLE_POLICY="$cluster_policy"; fi
-    exec env STARSHIP_RUNTIME_DIR="$scratch/cluster" "$bin_dir/starship-supervisor" cluster --headless
+    exec env STARSHIP_RUNTIME_DIR="$scratch/cluster" \
+        STARSHIP_VEHICLE_LOCAL_SOCKET="$cluster_socket" \
+        "$bin_dir/starshipd" cluster --headless
 ) >"$scratch/cluster.log" 2>&1 &
 cluster_pid=$!
 (
     if [ "$runtime_mode" = 711 ]; then unset STARSHIP_VEHICLE_POLICY; fi
-    exec env STARSHIP_RUNTIME_DIR="$scratch/infotainment" "$bin_dir/starship-supervisor" infotainment --headless
+    exec env STARSHIP_RUNTIME_DIR="$scratch/infotainment" \
+        STARSHIP_VEHICLE_LOCAL_SOCKET="$infotainment_socket" \
+        "$bin_dir/starshipd" infotainment --headless
 ) >"$scratch/infotainment.log" 2>&1 &
 infotainment_pid=$!
 
@@ -84,15 +143,15 @@ wait_for_file "$scratch/infotainment/ready"
 cluster_run=$(find "$scratch/cluster" -type d -name 'starship-*')
 infotainment_run=$(find "$scratch/infotainment" -type d -name 'starship-*')
 if [ "${STARSHIP_ISOLATE_USERS:-0}" = 1 ]; then
-    python3 - "$cluster_run" "$infotainment_run" <<'PY'
+    python3 - "$cluster_run" "$infotainment_run" "$cluster_socket" "$infotainment_socket" <<'PY'
 from pathlib import Path
 import stat
 import subprocess
 import sys
 
-cluster, infotainment = map(Path, sys.argv[1:])
-for runtime, daemon_uid in ((cluster, 10002), (infotainment, 10005)):
-    endpoint = (runtime / "vehicle/vehicle.sock").stat()
+cluster, infotainment, cluster_sock, infotainment_sock = map(Path, sys.argv[1:])
+for sock_path, daemon_uid in ((cluster_sock, 10002), (infotainment_sock, 10005)):
+    endpoint = sock_path.stat()
     assert (endpoint.st_uid, endpoint.st_gid, stat.S_IMODE(endpoint.st_mode)) == (daemon_uid, 10006, 0o660)
 
 for runtime, role, uid in ((cluster, "main", 10003), (cluster, "status", 10001),
@@ -134,10 +193,10 @@ def check(uid, gid, path, outcome):
     subprocess.run([sys.executable, "-c", probe, path, outcome], check=True,
                    user=uid, group=gid, extra_groups=[])
 
-check(10003, 10006, cluster / "vehicle/vehicle.sock", "state")
-check(10001, 10001, cluster / "vehicle/vehicle.sock", "filesystem")
-check(10001, 10006, cluster / "vehicle/vehicle.sock", "policy")
-check(10003, 10006, infotainment / "vehicle/vehicle.sock", "policy")
+check(10003, 10006, cluster_sock, "state")
+check(10001, 10001, cluster_sock, "filesystem")
+check(10001, 10006, cluster_sock, "policy")
+check(10003, 10006, infotainment_sock, "policy")
 check(10001, 10001, cluster / "display/main", "filesystem")
 print("Isolated applet UIDs, socket ownership, filesystem denial and Vehicled policy verified.")
 PY
@@ -177,6 +236,9 @@ kill -0 "$main_pid"
 kill -TERM "$infotainment_pid"
 wait "$infotainment_pid"
 infotainment_pid=
+kill -TERM "$infotainment_vehicled_pid"
+wait "$infotainment_vehicled_pid"
+infotainment_vehicled_pid=
 test ! -e "$infotainment_root"
 if kill -0 "$main_pid" 2>/dev/null; then
     echo "Infotainment left its main applet running" >&2
@@ -192,7 +254,9 @@ cluster_pid=
 mkdir -m "$runtime_mode" "$scratch/both"
 (
     if [ -n "$cluster_policy" ]; then export STARSHIP_VEHICLE_POLICY="$cluster_policy"; fi
-    exec env STARSHIP_RUNTIME_DIR="$scratch/both" "$bin_dir/starship-supervisor" --headless
+    exec env STARSHIP_RUNTIME_DIR="$scratch/both" \
+        STARSHIP_VEHICLE_LOCAL_SOCKET="$cluster_socket" \
+        "$bin_dir/starshipd" --headless
 ) >"$scratch/both.log" 2>&1 &
 both_pid=$!
 
@@ -208,5 +272,8 @@ wait_for_file "$both_run/infotainment/ready"
 kill -TERM "$both_pid"
 wait "$both_pid"
 both_pid=
+kill -TERM "$cluster_vehicled_pid"
+wait "$cluster_vehicled_pid"
+cluster_vehicled_pid=
 test ! -e "$both_run"
 echo "One headless session started both profiles and removed their runtime directories on shutdown."

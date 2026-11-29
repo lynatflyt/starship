@@ -1,6 +1,7 @@
 # Vehicle service
 
-The supervisor starts the same binary in `cluster` or `infotainment` mode.
+Run `starship-vehicled` independently alongside `starshipd` (or as its own systemd
+unit) in `cluster` or `infotainment` mode.
 The cluster owns the ProtoStar TTY, the adapter session, and the freshness of
 each reading. It serves local clients and can export a filtered state feed.
 Infotainment subscribes to that feed, caches the latest view, and evaluates
@@ -11,17 +12,18 @@ permissions for its own local clients. Both roles expose the same local API.
 The local endpoint defaults to `$XDG_RUNTIME_DIR/vehicle.sock`.
 Set `STARSHIP_VEHICLE_LOCAL_SOCKET` to use a different path.
 Set `STARSHIP_VEHICLE_LOCAL_GROUP_ONLY=1` to bind it with mode `0660`.
-In isolated container launches the supervisor configures both settings and
-uses GID `10006` for vehicle clients. The socket directory is owned by the
-daemon, and clients still need a grant for their own UID.
-Set `STARSHIP_VEHICLE_BOARD_SOCKET` on both roles to enable the board link.
-The cluster listens on that path and infotainment connects. On one Linux host
-the paths can point to the same socket. On separate boards, an authenticated
-transport must connect the two Unix endpoints and present its dedicated
-service UID on each side. The peer UID checks apply to the local end of that
-transport. Keep the socket directories under the control of their service
-owners. After an abrupt daemon kill, remove a stale socket in that directory
-before starting the daemon again.
+In isolated launches, the service runs under its dedicated UID with GID `10006`
+for vehicle clients. The socket directory is owned by the daemon, and clients
+still need a grant for their own UID.
+Set `STARSHIP_VEHICLE_BOARD_SOCKET` on both roles to enable the board link, which
+binds with mode `0660`. The cluster listens on that path and infotainment
+connects. On one Linux host the paths can point to the same socket. On separate
+boards, an authenticated transport must connect the two Unix endpoints and
+present its dedicated service UID on each side. The peer UID checks apply to the
+local end of that transport. Keep the socket directories under the control of
+their service owners. On startup, stale Unix sockets left behind by an abrupt
+termination are automatically probed and removed if inactive; live sockets or
+non-socket paths cause startup to fail safely.
 
 Set `STARSHIP_VEHICLE_POLICY` to a deployment-controlled JSON file. With no
 policy, access is denied. This example shows a cluster policy.

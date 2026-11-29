@@ -1,0 +1,13 @@
+[Unit]
+Description=Writable overlay for /usr/local/bin (dev only)
+After=systemd-tmpfiles-setup.service
+Before=starshipd.service starship-vehicled.service
+
+[Mount]
+What=overlay
+Where=/usr/local/bin
+Type=overlay
+Options=lowerdir=/usr/local/bin,upperdir=/run/starship-dev/upper,workdir=/run/starship-dev/work
+
+[Install]
+WantedBy=sysinit.target

@@ -2,14 +2,14 @@ use crate::{
     outbound,
     policy::{Board, Grant, Policy, ReadGrant},
 };
-use anyhow::{Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use serde::de::DeserializeOwned;
 use starship_protocol::vehicle_ipc::{
     checked_length, decode, encode, Action, CommandStatus, Request, Response, State,
 };
 use std::{
     fs, io,
-    os::unix::fs::PermissionsExt,
+    os::unix::fs::{FileTypeExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -41,8 +41,18 @@ pub struct Listener {
 
 impl Listener {
     pub fn bind(path: &Path, mode: u32) -> Result<Self> {
-        let socket = UnixListener::bind(path)
-            .with_context(|| format!("bind vehicle socket {}", path.display()))?;
+        let socket = match UnixListener::bind(path) {
+            Ok(socket) => socket,
+            Err(error) if error.kind() == io::ErrorKind::AddrInUse => {
+                remove_stale_socket(path)?;
+                UnixListener::bind(path)
+                    .with_context(|| format!("bind vehicle socket {}", path.display()))?
+            }
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("bind vehicle socket {}", path.display()));
+            }
+        };
         let listener = Self {
             path: path.to_owned(),
             socket,
@@ -85,6 +95,27 @@ impl Listener {
 impl Drop for Listener {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn remove_stale_socket(path: &Path) -> Result<()> {
+    let metadata = fs::symlink_metadata(path)
+        .with_context(|| format!("inspect existing vehicle socket {}", path.display()))?;
+    ensure!(
+        metadata.file_type().is_socket(),
+        "refusing to replace non-socket path {}",
+        path.display()
+    );
+    match std::os::unix::net::UnixStream::connect(path) {
+        Ok(_) => bail!("vehicle socket already in use: {}", path.display()),
+        Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {
+            fs::remove_file(path)
+                .with_context(|| format!("remove stale vehicle socket {}", path.display()))?;
+            Ok(())
+        }
+        Err(error) => {
+            Err(error).with_context(|| format!("probe existing vehicle socket {}", path.display()))
+        }
     }
 }
 
@@ -256,4 +287,31 @@ async fn read_frame<T: DeserializeOwned>(stream: &mut UnixStream) -> io::Result<
 
 async fn write_response(stream: &mut UnixStream, response: &Response) -> io::Result<()> {
     timeout(IO_TIMEOUT, stream.write_all(&encode(response)?)).await?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixListener as StdUnixListener;
+
+    #[tokio::test]
+    async fn bind_replaces_stale_socket_but_rejects_active_or_non_socket() {
+        let dir = std::env::temp_dir().join(format!("vehicled-ipc-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let stale = dir.join("stale.sock");
+        let bound = StdUnixListener::bind(&stale).unwrap();
+        drop(bound);
+        let listener = Listener::bind(&stale, 0o660).unwrap();
+        assert!(Listener::bind(&stale, 0o660).is_err());
+        drop(listener);
+
+        let file = dir.join("regular");
+        fs::write(&file, b"keep").unwrap();
+        assert!(Listener::bind(&file, 0o660).is_err());
+        assert_eq!(fs::read(&file).unwrap(), b"keep");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

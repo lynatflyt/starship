@@ -1,0 +1,40 @@
+#!/sbin/openrc-run
+
+name="starship-vehicled"
+description="Starship Vehicle Telemetry Daemon"
+
+supervisor="supervise-daemon"
+command="/usr/local/bin/starship-vehicled"
+command_args="${STARSHIP_PROFILE:-cluster}"
+command_user="${STARSHIP_VEHICLED_USER:-starship-cluster-vehicled}:starship-vehicle-clients"
+respawn_delay=2
+respawn_max=5
+respawn_period=30
+output_log="/var/log/starship-vehicled.log"
+error_log="/var/log/starship-vehicled.log"
+
+depend() {
+    need localmount
+    after udev-settle starship-dev-overlay local
+}
+
+start_pre() {
+    vehicled_user="${STARSHIP_VEHICLED_USER:-starship-cluster-vehicled}"
+    install -d -m 0710 -o "${vehicled_user}" -g starship-vehicle-clients /run/starship-vehicle
+    touch /var/log/starship-vehicled.log
+    chown "${vehicled_user}:starship-vehicle-clients" /var/log/starship-vehicled.log
+    chmod 0640 /var/log/starship-vehicled.log
+    export XDG_RUNTIME_DIR=/run/starship-vehicle
+    export STARSHIP_VEHICLE_LOCAL_SOCKET="${STARSHIP_VEHICLE_LOCAL_SOCKET:-/run/starship-vehicle/vehicle.sock}"
+    export STARSHIP_VEHICLE_LOCAL_GROUP_ONLY=1
+    if [ -n "${STARSHIP_VEHICLE_POLICY:-}" ]; then
+        export STARSHIP_VEHICLE_POLICY
+    else
+        unset STARSHIP_VEHICLE_POLICY
+    fi
+    if [ -n "${STARSHIP_PROTOSTAR_DEVICE:-}" ]; then
+        export STARSHIP_PROTOSTAR_DEVICE
+    else
+        unset STARSHIP_PROTOSTAR_DEVICE
+    fi
+}

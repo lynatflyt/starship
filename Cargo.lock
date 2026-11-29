@@ -2879,6 +2879,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "protostar-bench"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "cc",
+ "libc",
+ "pkg-config",
+ "protostar-types",
+ "serde",
+ "serde_json",
+ "starship-protocol",
+ "tempfile",
+]
+
+[[package]]
+name = "protostar-types"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "pxfm"
 version = "0.1.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3584,7 +3606,6 @@ name = "starship-compositor"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "libc",
  "smithay",
  "starship-common",
  "tracing",
@@ -3602,6 +3623,7 @@ dependencies = [
 name = "starship-protocol"
 version = "0.1.0"
 dependencies = [
+ "protostar-types",
  "serde",
  "serde_json",
 ]
@@ -3615,17 +3637,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "starship-supervisor"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "libc",
- "starship-common",
- "tempfile",
- "tokio",
-]
-
-[[package]]
 name = "starship-vehicled"
 version = "0.1.0"
 dependencies = [
@@ -3634,6 +3645,17 @@ dependencies = [
  "serde",
  "serde_json",
  "starship-protocol",
+ "tokio",
+]
+
+[[package]]
+name = "starshipd"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "libc",
+ "starship-common",
+ "tempfile",
  "tokio",
 ]
 
