@@ -25,8 +25,9 @@ target/
 *.md
 **/*.md
 
-# Track READMEs and the root ProtoStar specification
+# Track READMEs and root architecture/protocol docs
 !/ProtoStar.MD
+!/STARTUP_ARCHITECTURE.md
 !README.md
 !readme.md
 !README.MD

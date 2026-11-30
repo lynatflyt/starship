@@ -13,6 +13,20 @@ case "${PROFILE}" in
         ;;
 esac
 
+CARGO_PROFILE_MODE="${CARGO_PROFILE:-debug}"
+CARGO_PROFILE_ARGS=()
+case "${CARGO_PROFILE_MODE}" in
+    debug)
+        ;;
+    release)
+        CARGO_PROFILE_ARGS=(--release)
+        ;;
+    *)
+        echo "Unsupported CARGO_PROFILE: ${CARGO_PROFILE_MODE} (expected debug or release)" >&2
+        exit 2
+        ;;
+esac
+
 for cmd in qemu-system-x86_64 qemu-img curl ssh-keygen clang lld python3; do
     if ! command -v "${cmd}" >/dev/null 2>&1; then
         echo "Missing required host tool: ${cmd}" >&2
@@ -41,15 +55,15 @@ if [ ! -f "${SSH_KEY}" ]; then
     chmod 0600 "${SSH_KEY}"
 fi
 
-echo "Building Alpine musl binaries for ${PROFILE}..."
+echo "Building Alpine musl binaries (${CARGO_PROFILE_MODE}) for ${PROFILE}..."
 BIN_PKGS=(-p starship-compositor -p starship-placeholder -p starship-vehicled)
 if [ "${PROFILE}" = "cluster" ]; then
     BIN_PKGS+=(-p starship-shell)
 fi
-./scripts/build-alpine-musl.sh "${BIN_PKGS[@]}"
-./scripts/build-alpine-musl.sh -p starshipd --features dev-reload
+./scripts/build-alpine-musl.sh "${CARGO_PROFILE_ARGS[@]}" "${BIN_PKGS[@]}"
+./scripts/build-alpine-musl.sh "${CARGO_PROFILE_ARGS[@]}" -p starshipd --features dev-reload
 
-MUSL_BIN_DIR="${CARGO_TARGET_DIR:-target}/x86_64-unknown-linux-musl/debug"
+MUSL_BIN_DIR="${CARGO_TARGET_DIR:-target}/x86_64-unknown-linux-musl/${CARGO_PROFILE_MODE}"
 
 if [ ! -f "${BASE_IMAGE}" ]; then
     echo "Downloading Alpine cloud image to ${BASE_IMAGE}..."
@@ -168,7 +182,7 @@ trap report_fail EXIT
 
 ALPINE_VER="$(cut -d. -f1,2 /etc/alpine-release)"
 cat > /etc/apk/repositories <<REPO
-https://dl-cdn.alpinux.org/alpine/v${ALPINE_VER}/main
+https://dl-cdn.alpinelinux.org/alpine/v${ALPINE_VER}/main
 https://dl-cdn.alpinelinux.org/alpine/v${ALPINE_VER}/community
 REPO
 
@@ -218,12 +232,30 @@ if ! modinfo virtio_gpu >/dev/null 2>&1 || ! modinfo ftdi_sio >/dev/null 2>&1; t
     done
     apk del linux-virt || true
 fi
+
+# Trim initramfs to QEMU storage + ext4 only (drops cloud NIC, RAID, Hyper-V, generic KMS).
+if [ -f /etc/mkinitfs/mkinitfs.conf ]; then
+    cat > /etc/mkinitfs/mkinitfs.conf <<'MKINITFS'
+features="base ext4 virtio"
+MKINITFS
+    KVER="$(ls -1 /lib/modules | head -n 1 || true)"
+    if [ -n "${KVER}" ]; then
+        for img in /boot/initramfs-*; do
+            if [ -f "${img}" ]; then
+                mkinitfs -c /etc/mkinitfs/mkinitfs.conf -o "${img}" "${KVER}"
+            fi
+        done
+    fi
+fi
+
+# Remove bootloader wait and cloud-init kernel command-line bloat.
 for cfg in /boot/limine.conf /boot/limine/limine.conf /boot/EFI/limine/limine.conf; do
     if [ -f "${cfg}" ]; then
-        sed -i 's/^timeout:.*/timeout: 1/' "${cfg}"
+        sed -i 's/^timeout:.*/timeout: 0/' "${cfg}"
+        sed -i 's|^\([[:space:]]*cmdline:\).*|\1 root=LABEL=/ rootfstype=ext4 modules=ext4,virtio_blk quiet console=ttyS0,115200n8 console=tty0|' "${cfg}"
     fi
 done
-ls -la /boot
+ls -lh /boot
 
 ensure_group() {
     local gid="$1" name="$2"
@@ -265,30 +297,50 @@ if [ -f /etc/ssh/sshd_config ] && ! grep -q '^Include /etc/ssh/sshd_config.d' /e
     printf '\nPermitRootLogin prohibit-password\nPubkeyAuthentication yes\n' >> /etc/ssh/sshd_config
 fi
 
+# Load only the modules Starship needs during early boot (before default runlevel).
+cat > /etc/modules <<'MODS'
+virtio_gpu
+virtio_net
+ftdi_sio
+overlay
+MODS
+
+# Parallelize OpenRC startup and strip cloud/unused services from sysinit/boot/default.
+if [ -f /etc/rc.conf ]; then
+    if grep -q '^#*rc_parallel=' /etc/rc.conf; then
+        sed -i 's/^#*rc_parallel=.*/rc_parallel="YES"/' /etc/rc.conf
+    else
+        printf '\nrc_parallel="YES"\n' >> /etc/rc.conf
+    fi
+fi
+
 sed -i 's/-g seat //' /etc/init.d/seatd || true
 rc-update add udev sysinit
 rc-update add udev-trigger sysinit
-rc-update add udev-settle sysinit
+rc-update del udev-settle sysinit 2>/dev/null || true
+rc-update del mdev sysinit 2>/dev/null || true
+rc-update del hwdrivers sysinit 2>/dev/null || true
+
+rc-update del cloud-init-local boot 2>/dev/null || true
+rc-update del cloud-getty boot 2>/dev/null || true
+rc-update del acpid boot 2>/dev/null || true
+rc-update del swap boot 2>/dev/null || true
+
 rc-update add seatd default
 rc-update add sshd default
 rc-update add starship-dev-overlay default
 rc-update add starship-vehicled default
 rc-update add starshipd default
 
-for svc in cloud-init-hotplugd cloud-init cloud-config cloud-final; do
+for svc in cloud-init-hotplugd cloud-init cloud-config cloud-final chronyd local; do
     rc-update del "${svc}" default 2>/dev/null || true
 done
 mkdir -p /etc/cloud
 touch /etc/cloud/cloud-init.disabled
+rm -f /etc/local.d/10-starship-modules.start
 
-cat > /etc/local.d/10-starship-modules.start <<'MODS'
-#!/bin/sh
-modprobe virtio_gpu 2>/dev/null || true
-modprobe ftdi_sio 2>/dev/null || true
-modprobe overlay 2>/dev/null || true
-MODS
-chmod 0755 /etc/local.d/10-starship-modules.start
-rc-update add local default
+# Pre-build system fontconfig cache to avoid scanning fonts on every cold boot.
+fc-cache -f || true
 
 df -h
 sync

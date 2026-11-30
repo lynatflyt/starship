@@ -14,7 +14,7 @@ error_log="/var/log/starshipd.log"
 
 depend() {
     need localmount seatd
-    after udev-settle starship-dev-overlay starship-vehicled local
+    after starship-dev-overlay starship-vehicled modules
 }
 
 start_pre() {
