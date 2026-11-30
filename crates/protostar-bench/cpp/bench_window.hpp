@@ -10,6 +10,7 @@ class QDoubleSpinBox;
 class QLabel;
 class QPlainTextEdit;
 class QPushButton;
+class QSlider;
 class QSpinBox;
 class QTableWidget;
 class QTimer;
@@ -23,6 +24,7 @@ public:
 
 private slots:
     void pollSnapshot();
+    void flushDriveControls();
     void sendSpeed();
     void sendRpm();
     void sendHeartbeat();
@@ -34,7 +36,8 @@ private slots:
 
 private:
     void applyTheme();
-    void sendCommand(const QString &jsonCmd, const QString &okMessage);
+    void scheduleDriveEmit();
+    void sendCommand(const QString &jsonCmd, const QString &okMessage, bool refreshNow = true);
     void setChipTone(QLabel *label, const QString &text, const QString &tone);
     void setMeterState(QLabel *statusLabel, QLabel *valueLabel,
                        const QString &status, const QString &tone,
@@ -44,6 +47,7 @@ private:
 
     void *m_ctx;
     QTimer *m_timer = nullptr;
+    QTimer *m_driveTimer = nullptr;
 
     QLabel *m_sessionChip = nullptr;
     QLabel *m_sourceChip = nullptr;
@@ -63,8 +67,10 @@ private:
     QLabel *m_lockValue = nullptr;
 
     QDoubleSpinBox *m_speedSpin = nullptr;
+    QSlider *m_speedSlider = nullptr;
     QPushButton *m_sendSpeedBtn = nullptr;
     QSpinBox *m_rpmSpin = nullptr;
+    QSlider *m_rpmSlider = nullptr;
     QPushButton *m_sendRpmBtn = nullptr;
 
     QPushButton *m_doorOpenBtn = nullptr;
@@ -97,6 +103,13 @@ private:
     bool m_syncingControls = false;
     bool m_speedEdited = false;
     bool m_rpmEdited = false;
+    bool m_pendingLiveSpeed = false;
+    bool m_pendingLiveRpm = false;
+    double m_liveSpeedValue = 0.0;
+    int m_liveRpmValue = 0;
+    qint64 m_lastDriveEmitMs = 0;
+    qint64 m_lastSpeedSliderMs = 0;
+    qint64 m_lastRpmSliderMs = 0;
     bool m_attached = false;
     bool m_frozen = false;
     qint64 m_selectedPacketId = -1;

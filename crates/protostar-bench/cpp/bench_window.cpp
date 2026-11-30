@@ -6,6 +6,7 @@
 #include <QCheckBox>
 #include <QColor>
 #include <QComboBox>
+#include <QDateTime>
 #include <QDoubleSpinBox>
 #include <QFrame>
 #include <QGridLayout>
@@ -20,6 +21,7 @@
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QScrollArea>
+#include <QSlider>
 #include <QSpinBox>
 #include <QSplitter>
 #include <QStatusBar>
@@ -29,8 +31,15 @@
 #include <QTimer>
 #include <QVBoxLayout>
 #include <QWidget>
+#include <QtGlobal>
 
 namespace {
+
+constexpr int kSpeedSliderMaxTenths = 2400; // 0.0 .. 240.0 km/h
+constexpr int kRpmSliderMax = 8000;         // 0 .. 8000 rpm
+constexpr int kDriveEmitIntervalMs = 25;    // ~40 Hz live telemetry cadence (~115200 8N1 serial budget)
+constexpr int kUiPollIntervalMs = 33;       // ~30 Hz UI refresh
+constexpr qint64 kSliderSyncGraceMs = 250;
 
 QString jsonColorForTone(const QString &tone) {
     if (tone == QStringLiteral("good")) return QStringLiteral("#22c55e");
@@ -69,6 +78,23 @@ QFrame *makeMeterCard(const QString &title, const QString &canonicalName,
     *outStatus = statusLabel;
     *outValue = valueLabel;
     return card;
+}
+
+QHBoxLayout *makeScaleLegend(const QString &left, const QString &mid, const QString &right) {
+    auto *row = new QHBoxLayout();
+    row->setContentsMargins(2, 0, 2, 0);
+    auto *l = new QLabel(left);
+    auto *m = new QLabel(mid);
+    auto *r = new QLabel(right);
+    l->setObjectName(QStringLiteral("scaleLabel"));
+    m->setObjectName(QStringLiteral("scaleLabel"));
+    r->setObjectName(QStringLiteral("scaleLabel"));
+    row->addWidget(l);
+    row->addStretch();
+    row->addWidget(m);
+    row->addStretch();
+    row->addWidget(r);
+    return row;
 }
 
 } // namespace
@@ -156,10 +182,10 @@ BenchWindow::BenchWindow(void *ctx, QWidget *parent)
 
     auto *controlsGroup = new QGroupBox(QStringLiteral("Adapter Controls"));
     auto *ctrlLayout = new QVBoxLayout(controlsGroup);
-    ctrlLayout->setSpacing(10);
+    ctrlLayout->setSpacing(8);
 
-    // Speed
-    auto *speedLabel = new QLabel(QStringLiteral("Speed (km/h)"));
+    // Speed + live gas/brake slider
+    auto *speedLabel = new QLabel(QStringLiteral("Speed · Gas / Brakes (km/h)"));
     auto *speedRow = new QHBoxLayout();
     m_speedSpin = new QDoubleSpinBox();
     m_speedSpin->setRange(0.0, 655.35);
@@ -169,11 +195,20 @@ BenchWindow::BenchWindow(void *ctx, QWidget *parent)
     m_sendSpeedBtn->setObjectName(QStringLiteral("primaryButton"));
     speedRow->addWidget(m_speedSpin, 1);
     speedRow->addWidget(m_sendSpeedBtn);
+    m_speedSlider = new QSlider(Qt::Horizontal);
+    m_speedSlider->setRange(0, kSpeedSliderMaxTenths);
+    m_speedSlider->setSingleStep(10);
+    m_speedSlider->setPageStep(100);
+    m_speedSlider->setTickPosition(QSlider::TicksBelow);
+    m_speedSlider->setTickInterval(400);
+    m_speedSlider->setToolTip(QStringLiteral("Drag to emit live speed changes (0–240 km/h, ~40 Hz, 115200 8N1 serial pacing)"));
     ctrlLayout->addWidget(speedLabel);
     ctrlLayout->addLayout(speedRow);
+    ctrlLayout->addWidget(m_speedSlider);
+    ctrlLayout->addLayout(makeScaleLegend(QStringLiteral("0"), QStringLiteral("120"), QStringLiteral("240 km/h")));
 
-    // RPM
-    auto *rpmLabel = new QLabel(QStringLiteral("Engine speed (rpm)"));
+    // RPM + live rev slider
+    auto *rpmLabel = new QLabel(QStringLiteral("Engine speed · Revs (rpm)"));
     auto *rpmRow = new QHBoxLayout();
     m_rpmSpin = new QSpinBox();
     m_rpmSpin->setRange(0, 65535);
@@ -182,8 +217,21 @@ BenchWindow::BenchWindow(void *ctx, QWidget *parent)
     m_sendRpmBtn->setObjectName(QStringLiteral("primaryButton"));
     rpmRow->addWidget(m_rpmSpin, 1);
     rpmRow->addWidget(m_sendRpmBtn);
+    m_rpmSlider = new QSlider(Qt::Horizontal);
+    m_rpmSlider->setRange(0, kRpmSliderMax);
+    m_rpmSlider->setSingleStep(100);
+    m_rpmSlider->setPageStep(500);
+    m_rpmSlider->setTickPosition(QSlider::TicksBelow);
+    m_rpmSlider->setTickInterval(1000);
+    m_rpmSlider->setToolTip(QStringLiteral("Drag to emit live RPM changes (0–8000 rpm, ~40 Hz, 115200 8N1 serial pacing)"));
     ctrlLayout->addWidget(rpmLabel);
     ctrlLayout->addLayout(rpmRow);
+    ctrlLayout->addWidget(m_rpmSlider);
+    ctrlLayout->addLayout(makeScaleLegend(QStringLiteral("0"), QStringLiteral("4000"), QStringLiteral("8000 rpm")));
+
+    auto *driveNote = new QLabel(QStringLiteral("Sliders stream live at ~40 Hz over 115200 8N1 serial."));
+    driveNote->setObjectName(QStringLiteral("scaleLabel"));
+    ctrlLayout->addWidget(driveNote);
 
     // Driver door segmented buttons
     ctrlLayout->addWidget(new QLabel(QStringLiteral("Driver door")));
@@ -331,12 +379,62 @@ BenchWindow::BenchWindow(void *ctx, QWidget *parent)
     statusBar()->addWidget(m_footerEndpoint, 1);
 
     // Wire up signals
-    connect(m_speedSpin, &QDoubleSpinBox::valueChanged, this, [this](double) {
-        if (!m_syncingControls) m_speedEdited = true;
+    m_driveTimer = new QTimer(this);
+    m_driveTimer->setInterval(kDriveEmitIntervalMs);
+    connect(m_driveTimer, &QTimer::timeout, this, &BenchWindow::flushDriveControls);
+
+    connect(m_speedSpin, &QDoubleSpinBox::valueChanged, this, [this](double val) {
+        if (m_syncingControls) return;
+        m_speedEdited = true;
+        m_syncingControls = true;
+        m_speedSlider->setValue(qBound(0, static_cast<int>(qRound(val * 10.0)), kSpeedSliderMaxTenths));
+        m_syncingControls = false;
     });
-    connect(m_rpmSpin, &QSpinBox::valueChanged, this, [this](int) {
-        if (!m_syncingControls) m_rpmEdited = true;
+    connect(m_rpmSpin, &QSpinBox::valueChanged, this, [this](int val) {
+        if (m_syncingControls) return;
+        m_rpmEdited = true;
+        m_syncingControls = true;
+        m_rpmSlider->setValue(qBound(0, val, kRpmSliderMax));
+        m_syncingControls = false;
     });
+
+    connect(m_speedSlider, &QSlider::valueChanged, this, [this](int raw) {
+        if (m_syncingControls) return;
+        const double kmh = static_cast<double>(raw) / 10.0;
+        m_syncingControls = true;
+        m_speedSpin->setValue(kmh);
+        m_syncingControls = false;
+        m_speedEdited = false;
+        m_liveSpeedValue = kmh;
+        m_pendingLiveSpeed = true;
+        m_lastSpeedSliderMs = QDateTime::currentMSecsSinceEpoch();
+        scheduleDriveEmit();
+    });
+    connect(m_speedSlider, &QSlider::sliderReleased, this, [this]() {
+        m_lastSpeedSliderMs = QDateTime::currentMSecsSinceEpoch();
+        if (m_pendingLiveSpeed) {
+            scheduleDriveEmit();
+        }
+    });
+
+    connect(m_rpmSlider, &QSlider::valueChanged, this, [this](int rpm) {
+        if (m_syncingControls) return;
+        m_syncingControls = true;
+        m_rpmSpin->setValue(rpm);
+        m_syncingControls = false;
+        m_rpmEdited = false;
+        m_liveRpmValue = rpm;
+        m_pendingLiveRpm = true;
+        m_lastRpmSliderMs = QDateTime::currentMSecsSinceEpoch();
+        scheduleDriveEmit();
+    });
+    connect(m_rpmSlider, &QSlider::sliderReleased, this, [this]() {
+        m_lastRpmSliderMs = QDateTime::currentMSecsSinceEpoch();
+        if (m_pendingLiveRpm) {
+            scheduleDriveEmit();
+        }
+    });
+
     connect(m_sendSpeedBtn, &QPushButton::clicked, this, &BenchWindow::sendSpeed);
     connect(m_sendRpmBtn, &QPushButton::clicked, this, &BenchWindow::sendRpm);
 
@@ -383,7 +481,7 @@ BenchWindow::BenchWindow(void *ctx, QWidget *parent)
 
     m_timer = new QTimer(this);
     connect(m_timer, &QTimer::timeout, this, &BenchWindow::pollSnapshot);
-    m_timer->start(100);
+    m_timer->start(kUiPollIntervalMs);
     pollSnapshot();
 }
 
@@ -438,6 +536,11 @@ void BenchWindow::applyTheme() {
             color: #95abb9;
             font-size: 12px;
         }
+        QLabel#scaleLabel {
+            color: #768d9c;
+            font-size: 11px;
+            font-weight: 500;
+        }
         QLabel#chip, QLabel#badge {
             background-color: #19252c;
             border: 1px solid #2d3f4a;
@@ -484,6 +587,29 @@ void BenchWindow::applyTheme() {
             border: 1px solid #2e404b;
             border-radius: 5px;
             padding: 5px 8px;
+        }
+        QSlider::groove:horizontal {
+            background: #0e1418;
+            border: 1px solid #2a3b45;
+            height: 6px;
+            border-radius: 3px;
+        }
+        QSlider::sub-page:horizontal {
+            background: #1f7a62;
+            border: 1px solid #1f7a62;
+            height: 6px;
+            border-radius: 3px;
+        }
+        QSlider::handle:horizontal {
+            background: #22c55e;
+            border: 1px solid #ecfdf5;
+            width: 14px;
+            height: 14px;
+            margin: -5px 0;
+            border-radius: 7px;
+        }
+        QSlider::handle:horizontal:hover {
+            background: #4ade80;
         }
         QPlainTextEdit {
             background-color: #0b1013;
@@ -544,14 +670,50 @@ void BenchWindow::setMeterState(QLabel *statusLabel, QLabel *valueLabel,
     }
 }
 
-void BenchWindow::sendCommand(const QString &jsonCmd, const QString &okMessage) {
+void BenchWindow::scheduleDriveEmit() {
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    if (now - m_lastDriveEmitMs >= kDriveEmitIntervalMs) {
+        flushDriveControls();
+    }
+    if ((m_pendingLiveSpeed || m_pendingLiveRpm) && !m_driveTimer->isActive()) {
+        m_driveTimer->start();
+    }
+}
+
+void BenchWindow::flushDriveControls() {
+    if (!m_pendingLiveSpeed && !m_pendingLiveRpm) {
+        m_driveTimer->stop();
+        return;
+    }
+
+    QStringList fields;
+    QStringList summary;
+    if (m_pendingLiveSpeed) {
+        fields.append(QStringLiteral("\"speed\":%1").arg(m_liveSpeedValue, 0, 'f', 2));
+        summary.append(QStringLiteral("%1 km/h").arg(m_liveSpeedValue, 0, 'f', 1));
+        m_pendingLiveSpeed = false;
+    }
+    if (m_pendingLiveRpm) {
+        fields.append(QStringLiteral("\"rpm\":%1").arg(m_liveRpmValue));
+        summary.append(QStringLiteral("%1 rpm").arg(m_liveRpmValue));
+        m_pendingLiveRpm = false;
+    }
+
+    m_lastDriveEmitMs = QDateTime::currentMSecsSinceEpoch();
+    const QString jsonCmd = QStringLiteral("{%1}").arg(fields.join(QLatin1Char(',')));
+    sendCommand(jsonCmd, QStringLiteral("Live: %1").arg(summary.join(QStringLiteral(" · "))), false);
+}
+
+void BenchWindow::sendCommand(const QString &jsonCmd, const QString &okMessage, bool refreshNow) {
     QByteArray utf8 = jsonCmd.toUtf8();
     char *errPtr = nullptr;
     const bool ok = bench_send_command_json(m_ctx, utf8.constData(), &errPtr);
     if (ok) {
         m_feedbackLabel->setText(okMessage);
         m_feedbackLabel->setStyleSheet(QStringLiteral("color: #22c55e; font-size: 12px;"));
-        pollSnapshot();
+        if (refreshNow) {
+            pollSnapshot();
+        }
     } else {
         QString err = errPtr ? QString::fromUtf8(errPtr) : QStringLiteral("Command failed");
         if (errPtr) bench_free_string(errPtr);
@@ -563,6 +725,7 @@ void BenchWindow::sendCommand(const QString &jsonCmd, const QString &okMessage) 
 void BenchWindow::sendSpeed() {
     const double val = m_speedSpin->value();
     m_speedEdited = false;
+    m_pendingLiveSpeed = false;
     sendCommand(QStringLiteral("{\"speed\":%1,\"sample\":true}").arg(val, 0, 'f', 2),
                 QStringLiteral("Speed sample sent."));
 }
@@ -570,6 +733,7 @@ void BenchWindow::sendSpeed() {
 void BenchWindow::sendRpm() {
     const int val = m_rpmSpin->value();
     m_rpmEdited = false;
+    m_pendingLiveRpm = false;
     sendCommand(QStringLiteral("{\"rpm\":%1}").arg(val),
                 QStringLiteral("Engine speed set."));
 }
@@ -824,12 +988,19 @@ void BenchWindow::renderSnapshot(const QString &jsonText) {
               });
 
     // Sync controls
+    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
     m_syncingControls = true;
-    if (!m_speedEdited) {
-        m_speedSpin->setValue(input.value(QStringLiteral("speed")).toDouble());
+    if (!m_speedEdited && !m_pendingLiveSpeed && !m_speedSlider->isSliderDown()
+        && (nowMs - m_lastSpeedSliderMs > kSliderSyncGraceMs)) {
+        const double snapSpeed = input.value(QStringLiteral("speed")).toDouble();
+        m_speedSpin->setValue(snapSpeed);
+        m_speedSlider->setValue(qBound(0, static_cast<int>(qRound(snapSpeed * 10.0)), kSpeedSliderMaxTenths));
     }
-    if (!m_rpmEdited) {
-        m_rpmSpin->setValue(input.value(QStringLiteral("rpm")).toInt());
+    if (!m_rpmEdited && !m_pendingLiveRpm && !m_rpmSlider->isSliderDown()
+        && (nowMs - m_lastRpmSliderMs > kSliderSyncGraceMs)) {
+        const int snapRpm = input.value(QStringLiteral("rpm")).toInt();
+        m_rpmSpin->setValue(snapRpm);
+        m_rpmSlider->setValue(qBound(0, snapRpm, kRpmSliderMax));
     }
     const QString door = input.value(QStringLiteral("door")).toString();
     m_doorOpenBtn->setChecked(door == QStringLiteral("open"));
@@ -924,10 +1095,12 @@ void BenchWindow::renderPackets() {
     // Show newest 120 packets, newest at top
     const qsizetype startIdx = visible.size() > 120 ? visible.size() - 120 : 0;
     QList<PacketItem> shown;
+    shown.reserve(visible.size() - startIdx);
     for (qsizetype i = visible.size() - 1; i >= startIdx; --i) {
         shown.append(visible.at(i));
     }
 
+    m_packetTable->setUpdatesEnabled(false);
     m_packetTable->blockSignals(true);
     m_packetTable->setRowCount(shown.size());
     int selectedRow = -1;
@@ -936,32 +1109,41 @@ void BenchWindow::renderPackets() {
         if (pkt.id == m_selectedPacketId) {
             selectedRow = row;
         }
-        auto *tItem = new QTableWidgetItem(QStringLiteral("+%1s").arg(pkt.time, 0, 'f', 3));
-        tItem->setData(Qt::UserRole, pkt.id);
-        auto *dirItem = new QTableWidgetItem(pkt.direction == QStringLiteral("host")
-                                                 ? QStringLiteral("Host -> adapter")
-                                                 : QStringLiteral("Adapter -> host"));
-        auto *kindItem = new QTableWidgetItem(pkt.kind);
-        auto *seqItem = new QTableWidgetItem(pkt.hasSequence ? QString::number(pkt.sequence) : QStringLiteral("—"));
+        auto setCell = [&](int col, const QString &text, const QColor *fg = nullptr, const QVariant *userRole = nullptr) {
+            auto *item = m_packetTable->item(row, col);
+            if (!item) {
+                item = new QTableWidgetItem();
+                m_packetTable->setItem(row, col, item);
+            }
+            item->setText(text);
+            if (fg) {
+                item->setForeground(*fg);
+            }
+            if (userRole) {
+                item->setData(Qt::UserRole, *userRole);
+            }
+        };
+
+        const QVariant idVar(pkt.id);
+        setCell(0, QStringLiteral("+%1s").arg(pkt.time, 0, 'f', 3), nullptr, &idVar);
+        setCell(1, pkt.direction == QStringLiteral("host")
+                       ? QStringLiteral("Host -> adapter")
+                       : QStringLiteral("Adapter -> host"));
+        setCell(2, pkt.kind);
+        setCell(3, pkt.hasSequence ? QString::number(pkt.sequence) : QStringLiteral("—"));
+
         const QString crcLabel = pkt.crc == QStringLiteral("ok") ? QStringLiteral("OK")
                                  : pkt.crc == QStringLiteral("bad") ? QStringLiteral("BAD")
                                  : QStringLiteral("—");
-        auto *crcItem = new QTableWidgetItem(crcLabel);
-        crcItem->setForeground(QColor(pkt.crc == QStringLiteral("ok") ? QStringLiteral("#22c55e")
-                                                                      : QStringLiteral("#ef4444")));
+        const QColor crcColor(pkt.crc == QStringLiteral("ok") ? QStringLiteral("#22c55e")
+                                                              : QStringLiteral("#ef4444"));
+        setCell(4, crcLabel, &crcColor);
 
         QString summary = pkt.detail;
         if (!pkt.issue.isEmpty()) {
             summary = summary.isEmpty() ? pkt.issue : QStringLiteral("%1 · %2").arg(summary, pkt.issue);
         }
-        auto *detailItem = new QTableWidgetItem(summary);
-
-        m_packetTable->setItem(row, 0, tItem);
-        m_packetTable->setItem(row, 1, dirItem);
-        m_packetTable->setItem(row, 2, kindItem);
-        m_packetTable->setItem(row, 3, seqItem);
-        m_packetTable->setItem(row, 4, crcItem);
-        m_packetTable->setItem(row, 5, detailItem);
+        setCell(5, summary);
     }
 
     if (selectedRow >= 0) {
@@ -982,6 +1164,7 @@ void BenchWindow::renderPackets() {
         m_packetHex->clear();
     }
     m_packetTable->blockSignals(false);
+    m_packetTable->setUpdatesEnabled(true);
     if (m_packetTable->currentRow() >= 0) {
         packetSelectionChanged();
     }

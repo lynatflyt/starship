@@ -1,7 +1,12 @@
+#[cfg(feature = "winit")]
+use smithay::backend::{
+    renderer::{gles::GlesRenderer, ImportDma},
+    winit::WinitGraphicsBackend,
+};
 use smithay::{
-    backend::renderer::utils::on_commit_buffer_handler,
-    delegate_compositor, delegate_data_device, delegate_output, delegate_seat, delegate_shm,
-    delegate_xdg_decoration, delegate_xdg_shell,
+    backend::{allocator::dmabuf::Dmabuf, renderer::utils::on_commit_buffer_handler},
+    delegate_compositor, delegate_data_device, delegate_dmabuf, delegate_output, delegate_seat,
+    delegate_shm, delegate_xdg_decoration, delegate_xdg_shell,
     desktop::{Space, Window, WindowSurfaceType},
     input::{keyboard::XkbConfig, Seat, SeatHandler, SeatState},
     output::Output,
@@ -14,6 +19,7 @@ use smithay::{
     wayland::{
         buffer::BufferHandler,
         compositor::{CompositorClientState, CompositorHandler, CompositorState},
+        dmabuf::{DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier},
         output::OutputHandler,
         selection::{
             data_device::{
@@ -30,7 +36,7 @@ use smithay::{
 };
 use starship_common::launch::AppletRole;
 use std::{collections::HashMap, sync::LazyLock};
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 static DEFAULT_CLIENT_STATE: LazyLock<CompositorClientState> =
     LazyLock::new(CompositorClientState::default);
@@ -49,6 +55,10 @@ pub struct Starship {
     #[allow(dead_code)]
     pub xdg_decoration_state: XdgDecorationState,
     pub shm_state: ShmState,
+    pub dmabuf_state: DmabufState,
+    pub dmabuf_global: Option<DmabufGlobal>,
+    #[cfg(feature = "winit")]
+    pub backend: Option<WinitGraphicsBackend<GlesRenderer>>,
     pub seat_state: SeatState<Self>,
     pub data_device_state: DataDeviceState,
 
@@ -71,6 +81,7 @@ impl Starship {
         let xdg_shell_state = XdgShellState::new::<Self>(&display_handle);
         let xdg_decoration_state = XdgDecorationState::new::<Self>(&display_handle);
         let shm_state = ShmState::new::<Self>(&display_handle, vec![]);
+        let dmabuf_state = DmabufState::new();
         let mut seat_state = SeatState::new();
         let data_device_state = DataDeviceState::new::<Self>(&display_handle);
 
@@ -91,6 +102,10 @@ impl Starship {
             xdg_shell_state,
             xdg_decoration_state,
             shm_state,
+            dmabuf_state,
+            dmabuf_global: None,
+            #[cfg(feature = "winit")]
+            backend: None,
             seat_state,
             data_device_state,
             seat,
@@ -188,6 +203,34 @@ impl BufferHandler for Starship {
 impl ShmHandler for Starship {
     fn shm_state(&self) -> &ShmState {
         &self.shm_state
+    }
+}
+
+impl DmabufHandler for Starship {
+    fn dmabuf_state(&mut self) -> &mut DmabufState {
+        &mut self.dmabuf_state
+    }
+
+    fn dmabuf_imported(
+        &mut self,
+        _global: &DmabufGlobal,
+        dmabuf: Dmabuf,
+        notifier: ImportNotifier,
+    ) {
+        #[cfg(feature = "winit")]
+        if let Some(backend) = self.backend.as_mut() {
+            if let Err(err) = backend.renderer().import_dmabuf(&dmabuf, None) {
+                warn!(%err, "Failed to import client dmabuf");
+                notifier.failed();
+                return;
+            }
+            if let Err(err) = notifier.successful::<Self>() {
+                warn!(%err, "Failed to confirm dmabuf import");
+            }
+            return;
+        }
+        let _ = dmabuf;
+        notifier.failed();
     }
 }
 
@@ -325,6 +368,7 @@ impl XdgDecorationHandler for Starship {
 // Delegate macros
 delegate_compositor!(Starship);
 delegate_shm!(Starship);
+delegate_dmabuf!(Starship);
 delegate_seat!(Starship);
 delegate_data_device!(Starship);
 delegate_xdg_shell!(Starship);

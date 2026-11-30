@@ -5,9 +5,12 @@ use starship_protocol::{
 };
 use std::{
     env,
+    ffi::{c_char, c_int, CString},
     io::{self, Read, Write},
     os::unix::net::UnixStream,
     path::{Path, PathBuf},
+    process,
+    sync::Arc,
     thread,
     time::Duration,
 };
@@ -15,126 +18,194 @@ use std::{
 const FEED_TIMEOUT: Duration = Duration::from_secs(3);
 const RETRY_INTERVAL: Duration = Duration::from_millis(250);
 
-slint::slint! {
-    import { VerticalBox } from "std-widgets.slint";
+#[repr(C)]
+struct ClusterModelHandle {
+    _private: [u8; 0],
+}
 
-    export component Cluster inherits Window {
-        in property <string> feed-status: "Waiting for vehicled";
-        in property <string> adapter: "Adapter disconnected";
-        in property <string> details;
-        in property <string> capabilities;
-        in property <string> speed: "—";
-        in property <string> door: "Door status unavailable";
-        in property <bool> door-open;
-        in property <string> rpm: "Engine speed unavailable";
-        in property <string> driver-lock: "Driver lock unavailable";
+extern "C" {
+    fn cluster_model_create() -> *mut ClusterModelHandle;
+    fn cluster_model_update(
+        handle: *mut ClusterModelHandle,
+        feed_status: *const c_char,
+        adapter: *const c_char,
+        details: *const c_char,
+        capabilities: *const c_char,
+        speed: *const c_char,
+        door: *const c_char,
+        door_open: bool,
+        rpm: *const c_char,
+        driver_lock: *const c_char,
+    ) -> bool;
+    fn cluster_run_qt(
+        argc: c_int,
+        argv: *mut *mut c_char,
+        handle: *mut ClusterModelHandle,
+    ) -> c_int;
+    fn cluster_model_destroy(handle: *mut ClusterModelHandle);
+}
 
-        title: "Cluster";
-        no-frame: true;
-        background: #111922;
-        preferred-width: 800px;
-        preferred-height: 420px;
+struct ModelBridge {
+    ptr: *mut ClusterModelHandle,
+}
 
-        VerticalBox {
-            padding: 24px;
-            spacing: 12px;
-            alignment: center;
+unsafe impl Send for ModelBridge {}
+unsafe impl Sync for ModelBridge {}
 
-            Text { text: root.feed-status; color: #a8b7c6; font-size: 15px; horizontal-alignment: center; }
-            Text { text: root.adapter; color: #e7edf4; font-size: 26px; horizontal-alignment: center; }
-            Text { text: root.details; color: #a8b7c6; font-size: 15px; horizontal-alignment: center; }
-            Text { text: root.capabilities; color: #a8b7c6; font-size: 15px; horizontal-alignment: center; wrap: word-wrap; }
-            Text { text: root.speed; color: #e7edf4; font-size: 56px; horizontal-alignment: center; }
-            Text { text: root.door; color: root.door-open ? #ffb86e : #e7edf4; font-size: 23px; horizontal-alignment: center; }
-            Text { text: root.rpm; color: #e7edf4; font-size: 23px; horizontal-alignment: center; }
-            Text { text: root.driver-lock; color: #e7edf4; font-size: 23px; horizontal-alignment: center; }
+impl ModelBridge {
+    fn new() -> Self {
+        let ptr = unsafe { cluster_model_create() };
+        assert!(!ptr.is_null(), "cluster_model_create returned null");
+        Self { ptr }
+    }
+
+    fn update(&self, view: &ClusterView) -> bool {
+        let c_feed = to_cstring(&view.feed_status);
+        let c_adapter = to_cstring(&view.adapter);
+        let c_details = to_cstring(&view.details);
+        let c_caps = to_cstring(&view.capabilities);
+        let c_speed = to_cstring(&view.speed);
+        let c_door = to_cstring(&view.door);
+        let c_rpm = to_cstring(&view.rpm);
+        let c_lock = to_cstring(&view.driver_lock);
+
+        unsafe {
+            cluster_model_update(
+                self.ptr,
+                c_feed.as_ptr(),
+                c_adapter.as_ptr(),
+                c_details.as_ptr(),
+                c_caps.as_ptr(),
+                c_speed.as_ptr(),
+                c_door.as_ptr(),
+                view.door_open,
+                c_rpm.as_ptr(),
+                c_lock.as_ptr(),
+            )
         }
+    }
+
+    fn run_qt(&self) -> i32 {
+        let c_args: Vec<CString> = env::args().map(|arg| to_cstring(&arg)).collect();
+        let mut ptrs: Vec<*mut c_char> = c_args
+            .iter()
+            .map(|arg| arg.as_ptr() as *mut c_char)
+            .collect();
+        unsafe { cluster_run_qt(ptrs.len() as c_int, ptrs.as_mut_ptr(), self.ptr) }
     }
 }
 
-fn render_snapshot(window: &Cluster, snapshot: Option<State>) {
-    let status = match &snapshot {
+impl Drop for ModelBridge {
+    fn drop(&mut self) {
+        unsafe { cluster_model_destroy(self.ptr) };
+    }
+}
+
+fn to_cstring(s: &str) -> CString {
+    CString::new(s).unwrap_or_else(|_| CString::new(s.replace('\0', "")).unwrap())
+}
+
+struct ClusterView {
+    feed_status: String,
+    adapter: String,
+    details: String,
+    capabilities: String,
+    speed: String,
+    door: String,
+    door_open: bool,
+    rpm: String,
+    driver_lock: String,
+}
+
+fn format_snapshot(snapshot: Option<State>) -> ClusterView {
+    let feed_status = match &snapshot {
         None => "Disconnected from vehicled",
         Some(state) if !state.cluster_connected => "Vehicle feed unavailable",
         Some(state) if state.source_ready => "Vehicle source ready",
         Some(_) => "Vehicle source unavailable",
-    };
-    window.set_feed_status(status.into());
+    }
+    .to_owned();
     let snapshot = snapshot.unwrap_or_default();
 
-    if let Some(manifest) = &snapshot.adapter {
-        window.set_adapter(manifest.adapter.name.as_str().into());
+    let (adapter, details) = if let Some(manifest) = &snapshot.adapter {
         let mode = match manifest.write_mode {
             WriteMode::ListenOnly => "Listen-only",
             WriteMode::Enabled => "Adapter reports write support",
         };
-        window.set_details(
+        (
+            manifest.adapter.name.clone(),
             format!(
                 "ProtoStar {} · {} · firmware {} · {mode}",
                 manifest.protocol_version,
                 manifest.adapter.profile,
                 manifest.adapter.firmware_version,
-            )
-            .into(),
-        );
+            ),
+        )
     } else {
-        window.set_adapter(if snapshot.adapter_connected {
-            "Adapter connected".into()
-        } else {
-            "Adapter disconnected".into()
-        });
-        window.set_details("".into());
-    }
-    window.set_capabilities(
-        snapshot
-            .signals
-            .keys()
-            .cloned()
-            .collect::<Vec<_>>()
-            .join(" · ")
-            .into(),
-    );
+        (
+            if snapshot.adapter_connected {
+                "Adapter connected"
+            } else {
+                "Adapter disconnected"
+            }
+            .to_owned(),
+            String::new(),
+        )
+    };
+
+    let capabilities = snapshot
+        .signals
+        .keys()
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(" · ");
 
     let speed = match snapshot.reading(VehicleSignal::Chassis(ChassisSignal::Speed)) {
-        Some(Reading::Current(VehicleValue::SpeedKmh(speed))) => Some(format!("{speed:.2} km/h")),
-        Some(Reading::Stale) => Some("Speed stale".into()),
-        _ => None,
+        Some(Reading::Current(VehicleValue::SpeedKmh(speed))) => format!("{speed:.2} km/h"),
+        Some(Reading::Stale) => "Speed stale".to_owned(),
+        _ => "—".to_owned(),
     };
-    window.set_speed(speed.as_deref().unwrap_or("—").into());
 
-    let door = match snapshot.reading(VehicleSignal::Security(SecuritySignal::DriverDoorAjar)) {
+    let door_val = match snapshot.reading(VehicleSignal::Security(SecuritySignal::DriverDoorAjar)) {
         Some(Reading::Current(VehicleValue::DriverDoorAjar(ajar))) => Some(ajar),
         _ => None,
     };
-    window.set_door_open(door == Some(true));
-    window.set_door(
-        match door {
-            Some(true) => "Driver door open",
-            Some(false) => "Driver door closed",
-            None => "Door status unavailable",
-        }
-        .into(),
-    );
+    let door_open = door_val == Some(true);
+    let door = match door_val {
+        Some(true) => "Driver door open",
+        Some(false) => "Driver door closed",
+        None => "Door status unavailable",
+    }
+    .to_owned();
 
     let rpm = match snapshot.reading(VehicleSignal::Engine(EngineSignal::Rpm)) {
-        Some(Reading::Current(VehicleValue::EngineRpm(rpm))) => Some(format!("{rpm} rpm")),
-        Some(Reading::Stale) => Some("Engine speed stale".into()),
-        _ => None,
+        Some(Reading::Current(VehicleValue::EngineRpm(rpm))) => format!("{rpm} rpm"),
+        Some(Reading::Stale) => "Engine speed stale".to_owned(),
+        _ => "Engine speed unavailable".to_owned(),
     };
-    window.set_rpm(rpm.as_deref().unwrap_or("Engine speed unavailable").into());
 
     let locked = match snapshot.reading(VehicleSignal::Security(SecuritySignal::DriverDoorLocked)) {
         Some(Reading::Current(VehicleValue::DriverDoorLocked(locked))) => Some(locked),
         _ => None,
     };
-    window.set_driver_lock(
-        match locked {
-            Some(true) => "Driver door locked",
-            Some(false) => "Driver door unlocked",
-            None => "Driver lock unavailable",
-        }
-        .into(),
-    );
+    let driver_lock = match locked {
+        Some(true) => "Driver door locked",
+        Some(false) => "Driver door unlocked",
+        None => "Driver lock unavailable",
+    }
+    .to_owned();
+
+    ClusterView {
+        feed_status,
+        adapter,
+        details,
+        capabilities,
+        speed,
+        door,
+        door_open,
+        rpm,
+        driver_lock,
+    }
 }
 
 fn subscribe(path: &Path, mut on_state: impl FnMut(State) -> io::Result<()>) -> io::Result<()> {
@@ -165,30 +236,33 @@ fn subscribe(path: &Path, mut on_state: impl FnMut(State) -> io::Result<()>) -> 
     }
 }
 
-fn follow_vehicle(path: &Path, window: slint::Weak<Cluster>, trace: bool) {
-    let publish = |snapshot| {
-        window.upgrade_in_event_loop(move |window| {
-            render_snapshot(&window, snapshot);
-            if trace {
-                eprintln!(
-                    "Cluster vehicle UI: {} | {} | {} | {} | {} | {} | {}",
-                    window.get_adapter(),
-                    window.get_details(),
-                    window.get_speed(),
-                    window.get_door(),
-                    window.get_feed_status(),
-                    window.get_rpm(),
-                    window.get_driver_lock(),
-                );
-            }
-        })
+fn follow_vehicle(path: &Path, bridge: Arc<ModelBridge>, trace: bool) {
+    let publish = |snapshot: Option<State>| {
+        let view = format_snapshot(snapshot);
+        if trace {
+            eprintln!(
+                "Cluster vehicle UI: {} | {} | {} | {} | {} | {} | {}",
+                view.adapter,
+                view.details,
+                view.speed,
+                view.door,
+                view.feed_status,
+                view.rpm,
+                view.driver_lock,
+            );
+        }
+        bridge.update(&view)
     };
 
     let mut disconnected = false;
     loop {
         let result = subscribe(path, |snapshot| {
             disconnected = false;
-            publish(Some(snapshot)).map_err(io::Error::other)
+            if publish(Some(snapshot)) {
+                Ok(())
+            } else {
+                Err(io::Error::other("window closed"))
+            }
         });
         if !disconnected {
             if let Err(error) = result {
@@ -199,7 +273,7 @@ fn follow_vehicle(path: &Path, window: slint::Weak<Cluster>, trace: bool) {
                     );
                 }
             }
-            if publish(None).is_err() {
+            if !publish(None) {
                 return;
             }
             disconnected = true;
@@ -209,19 +283,24 @@ fn follow_vehicle(path: &Path, window: slint::Weak<Cluster>, trace: bool) {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let window = Cluster::new()?;
+    let bridge = Arc::new(ModelBridge::new());
     let socket = env::var_os("STARSHIP_VEHICLE_LOCAL_SOCKET")
         .map(PathBuf::from)
         .or_else(|| {
             env::var_os("XDG_RUNTIME_DIR").map(|runtime| PathBuf::from(runtime).join(LOCAL_SOCKET))
         });
     if let Some(path) = socket {
-        let weak = window.as_weak();
         let trace = env::var_os("STARSHIP_TRACE_VEHICLE_UI").is_some();
-        thread::spawn(move || follow_vehicle(&path, weak, trace));
+        let thread_bridge = Arc::clone(&bridge);
+        thread::spawn(move || follow_vehicle(&path, thread_bridge, trace));
     } else {
-        window.set_feed_status("Vehicled socket unavailable".into());
+        let mut view = format_snapshot(None);
+        view.feed_status = "Vehicled socket unavailable".to_owned();
+        bridge.update(&view);
     }
-    window.run()?;
+    let code = bridge.run_qt();
+    if code != 0 {
+        process::exit(code);
+    }
     Ok(())
 }

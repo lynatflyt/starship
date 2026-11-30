@@ -34,9 +34,6 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync"] }
 # Smithay compositor ecosystem
 smithay = { version = "0.7", default-features = false }
 
-# The nested compositor accepts shared-memory buffers from Wayland applets.
-slint = { version = "1.9", default-features = false, features = ["std", "backend-winit-wayland", "renderer-software", "compat-1-2"] }
-
 # Internal crates
 protostar-types = { path = "crates/protostar-types" }
 starship-common = { path = "crates/starship-common" }

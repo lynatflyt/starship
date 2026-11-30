@@ -21,22 +21,22 @@ The Dockerfile builds two Debian slim runtime images. Each runs `starship-vehicl
 | Cluster | Status bar placeholder and ProtoStar cluster visualizer |
 | Infotainment | Status bar, quick settings, and main content placeholders |
 
-One Slint test client supplies the placeholders so both profiles can verify placement and recovery while applets are rebuilt.
+One Qt 6 Quick client supplies the placeholders so both profiles can verify placement and recovery while applets are rebuilt.
 
 These images exercise the userspace startup architecture. The `deploy/` directory provides systemd units, udev rules, and QEMU devtooling toward embedded Linux hardware bring-up.
 
 ## QEMU VMs & live binary push
 
-For testing closer to production (real `/dev/ttyUSB0`, `virtio-gpu-gl` DRM Weston display, OpenRC/systemd service lifecycle, and isolated UIDs) without rebuilding the image on every edit:
+For testing closer to production (real `/dev/ttyUSB0`, `virtio-gpu-gl` Venus/Zink GPU acceleration with DRM Weston display, `virtio-multitouch-pci`, OpenRC/systemd service lifecycle, and isolated UIDs) without rebuilding the image on every edit:
 
-1. Provision the Alpine Linux dev VM images (downloads and caches the Alpine cloud base image, cross-builds dynamic `x86_64-unknown-linux-musl` binaries, installs Weston DRM/Mesa/`seatd`/`eudev`/SSH, OpenRC services from `deploy/openrc/`, and `deploy/udev/99-starship-protostar.rules`):
+1. Provision the Alpine Linux dev VM images (downloads and caches the Alpine cloud base image, cross-builds dynamic `x86_64-unknown-linux-musl` binaries against the Alpine Qt 6 sysroot, installs Weston DRM/Mesa/Vulkan Venus/`seatd`/`eudev`/Qt 6/SSH, OpenRC services from `deploy/openrc/`, and `deploy/udev/99-starship-protostar.rules`):
 
    ```sh
    make setup-dev-cluster
    make setup-dev-infotainment
    ```
 
-2. Launch one or both QEMU instances (each profile runs in its own VM with isolated disk, monitor socket, and SSH port—`2222` for `cluster`, `2223` for `infotainment`):
+2. Launch one or both QEMU instances (each profile runs in its own VM with isolated disk, monitor socket, and SSH port—`2222` for `cluster`, `2223` for `infotainment`; automatically enables VirtIO-GPU `blob=on,venus=on` when `/dev/udmabuf` is accessible):
 
    ```sh
    make cluster
@@ -65,13 +65,13 @@ See [ProtoStar.MD](ProtoStar.MD) for the 1.0 serial protocol, `#![no_std]` MCU c
 
 ### Run the Qt 6 bench visualizer (`protostar-bench`)
 
-On a Linux desktop with Qt 6 development libraries (`Qt6Widgets`, `moc`), connect `protostar-bench` to the running `cluster` VM (`make protostar` / `make qemu-sim`), or start the local desktop cluster window and the native Rust/Qt 6 ProtoStar Bench window together:
+On a Linux desktop with Qt 6 development libraries (`Qt6Widgets`, `Qt6Quick`, `moc`), connect `protostar-bench` to the running `cluster` VM (`make protostar` / `make qemu-sim`), or start the local desktop cluster window and the native Rust/Qt 6 ProtoStar Bench window together:
 
 ```sh
 make local-protostar
 ```
 
-The bench (`crates/protostar-bench`) connects the host-side adapter built on `protostar-types` to the cluster's `starship-vehicled` through a raw PTY (or a Unix chardev socket via `--connect-socket`). The Slint cluster window and the Qt 6 bench subscribe to the same vehicle IPC socket. Changes to speed, engine RPM, driver door position, and driver lock status appear in both.
+The bench (`crates/protostar-bench`) connects the host-side adapter built on `protostar-types` to the cluster's `starship-vehicled` through a raw PTY (or a Unix chardev socket via `--connect-socket`). The Qt 6 cluster window and the Qt 6 bench subscribe to the same vehicle IPC socket. Changes to speed, engine RPM, driver door position, and driver lock status appear in both.
 
 To run the Qt 6 bench by itself, start it with its standalone receiver:
 
@@ -121,7 +121,7 @@ After building the workspace binaries, `./scripts/test-protostar.sh` verifies st
 
 ## Run locally
 
-With Rust, Wayland and xkbcommon development libraries, use the launcher to build the selected profiles and start them in one foreground session.
+With Rust, Wayland, xkbcommon, and Qt 6 development libraries (`Qt6Quick`, `Qt6Widgets`, `moc`), use the launcher to build the selected profiles and start them in one foreground session.
 
 | Command | Display |
 | --- | --- |

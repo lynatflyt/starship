@@ -1,6 +1,6 @@
 use crate::{
     cli::Options,
-    ipc::CommandRequest,
+    ipc::{CommandRequest, WakeSignal},
     trace::{Direction, PacketRecord, WireTrace},
 };
 use anyhow::{bail, Context, Result};
@@ -39,6 +39,10 @@ use std::{
 
 const MAX_LOGS: usize = 30;
 const TX_CAP: usize = 16384;
+/// 115200 8N1 serial line rate (10 bits per byte = 11,520 bytes/sec).
+const SERIAL_BYTES_PER_SEC: f64 = 11_520.0;
+/// Small idle credit so a single live observation packet can start transmitting immediately.
+const SERIAL_BURST_CAP: f64 = 32.0;
 
 #[derive(Clone, Serialize)]
 pub struct BenchInputSnapshot {
@@ -148,6 +152,7 @@ impl Endpoint {
 pub struct BenchEngine {
     pub shared: Arc<SharedState>,
     pub cmd_tx: Sender<CommandRequest>,
+    wake: Arc<WakeSignal>,
     stop: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
     children: Vec<Child>,
@@ -235,6 +240,7 @@ impl BenchEngine {
         }));
 
         let stop = Arc::new(AtomicBool::new(false));
+        let wake = Arc::new(WakeSignal::new().context("create simulator wake pipe")?);
         let mut threads = Vec::new();
         let mut children = Vec::new();
         let mut runtime_temp = None;
@@ -328,9 +334,10 @@ impl BenchEngine {
         {
             let control_path = opts.directory.join("control.sock");
             let tx_clone = cmd_tx.clone();
+            let wake_clone = Arc::clone(&wake);
             let st = Arc::clone(&stop);
             threads.push(thread::spawn(move || {
-                crate::ipc::run_control_server(&control_path, tx_clone, st);
+                crate::ipc::run_control_server(&control_path, tx_clone, wake_clone, st);
             }));
         }
 
@@ -338,15 +345,17 @@ impl BenchEngine {
             let sim_opts = opts.clone();
             let symlink = device_symlink.clone();
             let s = Arc::clone(&shared);
+            let wake_clone = Arc::clone(&wake);
             let st = Arc::clone(&stop);
             threads.push(thread::spawn(move || {
-                run_sim_loop(sim_opts, symlink, s, cmd_rx, st);
+                run_sim_loop(sim_opts, symlink, s, cmd_rx, wake_clone, st);
             }));
         }
 
         Ok(Self {
             shared,
             cmd_tx,
+            wake,
             stop,
             threads,
             children,
@@ -364,6 +373,7 @@ impl BenchEngine {
                 reply: reply_tx,
             })
             .map_err(|_| "Simulator engine stopped".to_owned())?;
+        self.wake.notify();
         reply_rx
             .recv_timeout(Duration::from_secs(2))
             .map_err(|_| "Simulator did not respond".to_owned())?
@@ -373,6 +383,7 @@ impl BenchEngine {
 impl Drop for BenchEngine {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        self.wake.notify();
         for child in &mut self.children {
             unsafe {
                 libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
@@ -409,6 +420,8 @@ struct SimCore {
     session: AdapterSession,
     trace: WireTrace,
     tx_buf: VecDeque<u8>,
+    tx_budget: f64,
+    last_tx_refill: Instant,
     speed: VehicleSpeed,
     rpm: EngineRpm,
     door: DriverDoorAjar,
@@ -423,6 +436,7 @@ struct SimCore {
 
 impl SimCore {
     fn new(opts: Options, device_symlink: PathBuf) -> Self {
+        let now = Instant::now();
         Self {
             speed: opts.speed,
             rpm: opts.rpm,
@@ -436,12 +450,33 @@ impl SimCore {
             session: AdapterSession::new(),
             trace: WireTrace::new(),
             tx_buf: VecDeque::new(),
+            tx_budget: SERIAL_BURST_CAP,
+            last_tx_refill: now,
             paused: false,
             source_ready: true,
             link_up: true,
-            last_packet: Instant::now(),
-            next_frag_at: Instant::now(),
+            last_packet: now,
+            next_frag_at: now,
         }
+    }
+
+    fn refill_tx_budget(&mut self, now: Instant) {
+        let dt = now
+            .saturating_duration_since(self.last_tx_refill)
+            .as_secs_f64();
+        self.last_tx_refill = now;
+        self.tx_budget = (self.tx_budget + dt * SERIAL_BYTES_PER_SEC).min(SERIAL_BURST_CAP);
+    }
+
+    fn can_flush_now(&mut self, now: Instant) -> bool {
+        if self.tx_buf.is_empty() {
+            return false;
+        }
+        if self.fragment {
+            return now >= self.next_frag_at;
+        }
+        self.refill_tx_budget(now);
+        self.tx_budget >= 1.0
     }
 
     fn attach(&mut self) {
@@ -695,15 +730,22 @@ impl SimCore {
         if self.tx_buf.is_empty() {
             return;
         }
-        if self.fragment && Instant::now() < self.next_frag_at {
+        let now = Instant::now();
+        if self.fragment && now < self.next_frag_at {
             return;
         }
-        let contiguous = self.tx_buf.make_contiguous();
-        let limit = if self.fragment {
-            contiguous.len().min(32)
+        let budget_limit = if self.fragment {
+            32
         } else {
-            contiguous.len()
+            self.refill_tx_budget(now);
+            let avail = self.tx_budget.floor() as usize;
+            if avail == 0 {
+                return;
+            }
+            avail
         };
+        let contiguous = self.tx_buf.make_contiguous();
+        let limit = contiguous.len().min(budget_limit);
         let written = unsafe { libc::write(fd, contiguous.as_ptr().cast(), limit) };
         if written < 0 {
             let err = io::Error::last_os_error();
@@ -715,6 +757,9 @@ impl SimCore {
         }
         let n = written as usize;
         if n > 0 {
+            if !self.fragment {
+                self.tx_budget = (self.tx_budget - n as f64).max(0.0);
+            }
             self.trace.feed(Direction::Adapter, &contiguous[..n]);
             self.tx_buf.drain(..n);
             if self.fragment && !self.tx_buf.is_empty() {
@@ -779,6 +824,7 @@ fn run_sim_loop(
     device_symlink: PathBuf,
     shared: Arc<SharedState>,
     cmd_rx: Receiver<CommandRequest>,
+    wake: Arc<WakeSignal>,
     stop: Arc<AtomicBool>,
 ) {
     let mut core = SimCore::new(opts, device_symlink);
@@ -794,30 +840,68 @@ fn run_sim_loop(
             let _ = req.reply.send(res);
         }
 
+        let now = Instant::now();
+        let can_flush = core.can_flush_now(now);
+        let timeout_ms = if !core.tx_buf.is_empty() && !can_flush {
+            if core.fragment {
+                core.next_frag_at
+                    .saturating_duration_since(now)
+                    .as_millis()
+                    .clamp(1, 20) as libc::c_int
+            } else {
+                1
+            }
+        } else {
+            next_tick
+                .saturating_duration_since(now)
+                .as_millis()
+                .clamp(1, 20) as libc::c_int
+        };
+
+        let wake_fd = wake.read_fd();
         if let Some(fd) = core.endpoint.fd() {
             let mut events = libc::POLLIN;
-            if !core.tx_buf.is_empty() && (!core.fragment || Instant::now() >= core.next_frag_at) {
+            if can_flush {
                 events |= libc::POLLOUT;
             }
-            let mut pfd = libc::pollfd {
-                fd,
-                events,
-                revents: 0,
-            };
-            let _ = unsafe { libc::poll(&mut pfd, 1, 20) };
-            if (pfd.revents & libc::POLLIN) != 0 {
+            let mut pfds = [
+                libc::pollfd {
+                    fd,
+                    events,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: wake_fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            let _ =
+                unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) };
+            if (pfds[1].revents & libc::POLLIN) != 0 {
+                wake.drain();
+            }
+            if (pfds[0].revents & libc::POLLIN) != 0 {
                 core.read_rx();
             }
-            if (pfd.revents & libc::POLLOUT) != 0 {
+            if (pfds[0].revents & libc::POLLOUT) != 0 {
                 core.flush_tx();
             }
-            if (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0
+            if (pfds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0
                 && !matches!(core.endpoint, Endpoint::None)
             {
                 core.read_rx();
             }
         } else {
-            thread::sleep(Duration::from_millis(20));
+            let mut pfd = libc::pollfd {
+                fd: wake_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let _ = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+            if (pfd.revents & libc::POLLIN) != 0 {
+                wake.drain();
+            }
         }
 
         if Instant::now() >= next_tick {
@@ -950,5 +1034,68 @@ mod tests {
         assert_eq!(snap["input"]["speed"], 42.5);
         assert_eq!(snap["input"]["rpm"], 3200);
         assert!(!snap["packets"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn live_updates_wake_immediately_and_emit_packets() {
+        let dir = tempfile::tempdir().unwrap();
+        let chardev = dir.path().join("protostar.sock");
+        let sim_dir = dir.path().join("sim");
+
+        let listener = UnixListener::bind(&chardev).unwrap();
+        let opts = Options::parse_from([
+            "--directory",
+            sim_dir.to_str().unwrap(),
+            "--connect-socket",
+            chardev.to_str().unwrap(),
+        ])
+        .unwrap();
+
+        let engine = BenchEngine::start(&opts).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        peer.write_all(HELLO).unwrap();
+
+        // Drain initial handshake + observations
+        let mut buf = [0u8; 1024];
+        let mut received = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            match peer.read(&mut buf) {
+                Ok(n) if n > 0 => received.extend_from_slice(&buf[..n]),
+                _ => break,
+            }
+            if received.iter().filter(|&&b| b == 0).count() >= 7 {
+                break;
+            }
+        }
+        assert!(received.iter().filter(|&&b| b == 0).count() >= 7);
+
+        // Emit rapid 40 Hz updates (every 25ms) simulating gas/revs
+        let start = Instant::now();
+        for step in 1..=5 {
+            engine
+                .send_command(CommandUpdate {
+                    speed: Some(f64::from(step) * 12.5),
+                    rpm: Some(900 + step * 400),
+                    ..Default::default()
+                })
+                .unwrap();
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(start.elapsed() < Duration::from_millis(500));
+
+        let mut extra = Vec::new();
+        let read_deadline = Instant::now() + Duration::from_millis(200);
+        peer.set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        while Instant::now() < read_deadline {
+            match peer.read(&mut buf) {
+                Ok(n) if n > 0 => extra.extend_from_slice(&buf[..n]),
+                _ => break,
+            }
+        }
+        // 5 updates * 2 signals (speed + rpm) = 10 delimited packets
+        assert!(extra.iter().filter(|&&b| b == 0).count() >= 10);
     }
 }

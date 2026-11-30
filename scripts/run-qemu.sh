@@ -143,6 +143,22 @@ else
     ACCEL_ARGS=(-cpu max)
 fi
 
+GPU_DEVICE="${STARSHIP_QEMU_GPU_DEVICE:-}"
+if [ -z "${GPU_DEVICE}" ]; then
+    if [ -r /dev/udmabuf ] && [ -w /dev/udmabuf ] \
+        && qemu-system-x86_64 -device virtio-gpu-gl,help 2>/dev/null | grep -q 'venus='; then
+        GPU_DEVICE="virtio-gpu-gl,blob=on,venus=on,hostmem=256M"
+    else
+        GPU_DEVICE="virtio-gpu-gl"
+    fi
+fi
+
+INPUT_ARGS=(-device virtio-tablet-pci -device virtio-keyboard-pci)
+if [ "${STARSHIP_QEMU_MULTITOUCH:-1}" != "0" ] \
+    && qemu-system-x86_64 -device help 2>/dev/null | grep -q 'virtio-multitouch-pci'; then
+    INPUT_ARGS+=(-device virtio-multitouch-pci)
+fi
+
 exec qemu-system-x86_64 \
     -name "${VM_NAME}" \
     "${ACCEL_ARGS[@]}" \
@@ -150,10 +166,9 @@ exec qemu-system-x86_64 \
     -smp "${CPUS}" \
     -drive "file=${IMAGE},format=qcow2,if=virtio" \
     -vga none \
-    -device virtio-gpu-gl \
+    -device "${GPU_DEVICE}" \
     -display "${DISPLAY_BACKEND}" \
-    -device virtio-tablet-pci \
-    -device virtio-keyboard-pci \
+    "${INPUT_ARGS[@]}" \
     "${USB_PROTOSTAR_ARGS[@]}" \
     -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:${SSH_PORT}-:22" \
     -device virtio-net-pci,netdev=net0 \

@@ -1,6 +1,7 @@
 FROM rust:1.100.0-trixie AS build
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    pkg-config libwayland-dev libxkbcommon-dev \
+    g++ pkg-config libwayland-dev libxkbcommon-dev \
+    qt6-base-dev qt6-base-dev-tools qt6-declarative-dev \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
@@ -11,6 +12,8 @@ RUN cargo build --locked --release \
 FROM debian:trixie-slim AS runtime
 RUN apt-get update && apt-get install -y --no-install-recommends \
     weston libegl1 libgl1-mesa-dri libxkbcommon0 fonts-dejavu-core \
+    libqt6core6t64 libqt6gui6 libqt6qml6 libqt6quick6 \
+    qml6-module-qtquick qml6-module-qtquick-window qt6-wayland \
     && rm -rf /var/lib/apt/lists/* \
     && install -d -m 0711 /run/starship \
     && install -d -m 0700 -o 10002 /run/starship-vehicle

@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use smithay::{
     backend::{
+        egl::EGLDevice,
         input::{
             AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, InputEvent,
             KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent, TouchEvent,
@@ -13,6 +14,7 @@ use smithay::{
             },
             gles::{GlesError, GlesFrame, GlesRenderer},
             utils::CommitCounter,
+            ImportDma,
         },
         winit::{self, WinitEvent, WinitGraphicsBackend, WinitInput},
     },
@@ -25,12 +27,13 @@ use smithay::{
     reexports::calloop::EventLoop,
     reexports::wayland_server::Resource,
     utils::{Logical, Physical, Point, Rectangle, Scale, Size, Transform, SERIAL_COUNTER},
-    wayland::socket::ListeningSocketSource,
+    wayland::{dmabuf::DmabufFeedbackBuilder, socket::ListeningSocketSource},
 };
 use starship_common::launch::AppletRole;
 use std::{
     collections::{hash_map::Entry, HashMap},
     env, fs, io,
+    os::unix::fs::MetadataExt,
     path::Path,
     sync::Arc,
     time::Duration,
@@ -162,6 +165,43 @@ pub fn run() -> Result<()> {
     // Create compositor state
     let mut state = Starship::new(display_handle.clone(), profile == "infotainment");
 
+    let software = env::var_os("LIBGL_ALWAYS_SOFTWARE").as_deref() == Some("1".as_ref());
+    if !software {
+        let egl_display = backend.renderer().egl_context().display();
+        let render_dev = EGLDevice::device_for_display(egl_display)
+            .ok()
+            .and_then(|dev| {
+                dev.render_device_path()
+                    .or_else(|_| dev.drm_device_path())
+                    .ok()
+            })
+            .and_then(|path| fs::metadata(&path).ok().map(|meta| (path, meta.rdev())));
+        let formats = backend.renderer().dmabuf_formats();
+        if formats.iter().next().is_some() {
+            if let Some((path, rdev)) = render_dev {
+                match DmabufFeedbackBuilder::new(rdev as _, formats).build() {
+                    Ok(feedback) => {
+                        let global = state
+                            .dmabuf_state
+                            .create_global_with_default_feedback::<Starship>(
+                                &display_handle,
+                                &feedback,
+                            );
+                        state.dmabuf_global = Some(global);
+                        info!(device = %path.display(), "Initialized linux-dmabuf with feedback");
+                    }
+                    Err(err) => warn!(%err, "Failed to build dmabuf feedback"),
+                }
+            } else {
+                let global = state
+                    .dmabuf_state
+                    .create_global::<Starship>(&display_handle, formats);
+                state.dmabuf_global = Some(global);
+                info!("Initialized linux-dmabuf (v3)");
+            }
+        }
+    }
+
     // Create the output (represents the display)
     let output = Output::new(
         "winit".to_string(),
@@ -227,6 +267,8 @@ pub fn run() -> Result<()> {
             })
             .context("register applet listener")?;
     }
+
+    state.backend = Some(backend);
 
     let error_elements: HashMap<_, _> = AppletRole::ALL
         .into_iter()
@@ -300,13 +342,19 @@ pub fn run() -> Result<()> {
                 .map(String::as_str)
                 .collect::<Vec<_>>()
                 .join(" | ");
+            let window = state
+                .backend
+                .as_ref()
+                .expect("winit backend initialized")
+                .window();
             if messages.is_empty() {
-                backend.window().set_title(&title);
+                window.set_title(&title);
             } else {
-                backend.window().set_title(&format!("{title} — {messages}"));
+                window.set_title(&format!("{title} — {messages}"));
             }
         }
 
+        let mut backend = state.backend.take().expect("winit backend initialized");
         let visible = render_frame(
             &mut backend,
             &mut state,
@@ -314,8 +362,9 @@ pub fn run() -> Result<()> {
             &mut damage_tracker,
             &failures,
             &error_elements,
-        )
-        .context("present compositor frame")?;
+        );
+        state.backend = Some(backend);
+        let visible = visible.context("present compositor frame")?;
         for (role, pid) in &visible {
             if presented.get(role) != Some(pid) {
                 fs::write(role.presented(runtime), pid.to_string())

@@ -4,7 +4,12 @@ fn find_moc() -> String {
     if let Ok(moc) = env::var("QT6_MOC") {
         return moc;
     }
-    for candidate in ["/usr/lib/qt6/moc", "/usr/libexec/qt6/moc", "moc"] {
+    for candidate in [
+        "/usr/lib/qt6/moc",
+        "/usr/lib/qt6/libexec/moc",
+        "/usr/libexec/qt6/moc",
+        "moc",
+    ] {
         if Command::new(candidate).arg("-v").output().is_ok() {
             return candidate.to_owned();
         }

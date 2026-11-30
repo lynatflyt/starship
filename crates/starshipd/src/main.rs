@@ -137,7 +137,7 @@ impl Applet {
         Ok(())
     }
 
-    fn poll(&mut self, runtime: &Path, bin_dir: &Path, vehicle_socket: &Path) -> Result<()> {
+    fn poll(&mut self, runtime: &Path, bin_dir: &Path, vehicle_socket: &Path, display_mode: DisplayMode) -> Result<()> {
         let now = Instant::now();
         if let Some(app) = self.running.as_mut() {
             let pid = app.child.child.id();
@@ -178,7 +178,8 @@ impl Applet {
                 .args(self.label)
                 .env("XDG_RUNTIME_DIR", runtime)
                 .env("WAYLAND_DISPLAY", self.role.name())
-                .env("SLINT_BACKEND", "winit-software")
+                .env("QT_QPA_PLATFORM", "wayland")
+                .env("QT_WAYLAND_DISABLE_WINDOWDECORATION", "1")
                 .env_remove("WAYLAND_SOCKET")
                 .env_remove("DISPLAY")
                 .env_remove("STARSHIP_PROTOSTAR_DEVICE")
@@ -187,6 +188,11 @@ impl Applet {
                 .env_remove("STARSHIP_VEHICLE_BENCH")
                 .env_remove("DBUS_SESSION_BUS_ADDRESS")
                 .env_remove("DBUS_SYSTEM_BUS_ADDRESS");
+            if display_mode == DisplayMode::Headless {
+                command
+                    .env("LIBGL_ALWAYS_SOFTWARE", "1")
+                    .env("QSG_RHI_BACKEND", "software");
+            }
             if let Some(uid) = self.uid {
                 let display = runtime.join(self.role.name());
                 let app_runtime = runtime.with_file_name(self.role.name());
@@ -537,7 +543,7 @@ async fn run(
             }
         }
         for app in &mut applets {
-            app.poll(&display_runtime, options.bin_dir, &vehicle_socket)?;
+            app.poll(&display_runtime, options.bin_dir, &vehicle_socket, options.display_mode)?;
         }
         let ready = applets.iter().all(Applet::ready);
         if ready != healthy {

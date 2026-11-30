@@ -5,6 +5,7 @@ use std::{
     io::{self, BufRead, BufReader, Read, Write},
     os::unix::{
         fs::{FileTypeExt, PermissionsExt},
+        io::{AsRawFd, FromRawFd, OwnedFd, RawFd},
         net::{UnixListener, UnixStream},
     },
     path::Path,
@@ -18,6 +19,47 @@ use std::{
 };
 
 const FEED_TIMEOUT: Duration = Duration::from_secs(3);
+
+pub struct WakeSignal {
+    read_fd: OwnedFd,
+    write_fd: OwnedFd,
+}
+
+impl WakeSignal {
+    pub fn new() -> io::Result<Self> {
+        let mut fds = [-1 as libc::c_int; 2];
+        let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self {
+            read_fd: unsafe { OwnedFd::from_raw_fd(fds[0]) },
+            write_fd: unsafe { OwnedFd::from_raw_fd(fds[1]) },
+        })
+    }
+
+    pub fn read_fd(&self) -> RawFd {
+        self.read_fd.as_raw_fd()
+    }
+
+    pub fn notify(&self) {
+        let byte: u8 = 1;
+        unsafe {
+            libc::write(self.write_fd.as_raw_fd(), (&byte as *const u8).cast(), 1);
+        }
+    }
+
+    pub fn drain(&self) {
+        let mut buf = [0u8; 64];
+        loop {
+            let n =
+                unsafe { libc::read(self.read_fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+            if n <= 0 {
+                break;
+            }
+        }
+    }
+}
 
 pub fn run_vehicle_watcher(path: &Path, shared: Arc<SharedState>, stop: Arc<AtomicBool>) {
     while !stop.load(Ordering::Relaxed) {
@@ -69,6 +111,7 @@ fn subscribe_once(path: &Path, shared: &SharedState, stop: &AtomicBool) -> Resul
 pub fn run_control_server(
     control_path: &Path,
     cmd_tx: Sender<CommandRequest>,
+    wake: Arc<WakeSignal>,
     stop: Arc<AtomicBool>,
 ) {
     if let Ok(meta) = fs::symlink_metadata(control_path) {
@@ -88,7 +131,7 @@ pub fn run_control_server(
     while !stop.load(Ordering::Relaxed) {
         match listener.accept() {
             Ok((stream, _)) => {
-                handle_control_client(stream, &cmd_tx);
+                handle_control_client(stream, &cmd_tx, &wake);
             }
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(50));
@@ -104,7 +147,7 @@ pub struct CommandRequest {
     pub reply: Sender<Result<(), String>>,
 }
 
-fn handle_control_client(stream: UnixStream, cmd_tx: &Sender<CommandRequest>) {
+fn handle_control_client(stream: UnixStream, cmd_tx: &Sender<CommandRequest>, wake: &WakeSignal) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
     let mut write_stream = match stream.try_clone() {
@@ -125,6 +168,7 @@ fn handle_control_client(stream: UnixStream, cmd_tx: &Sender<CommandRequest>) {
                     })
                     .is_ok()
                 {
+                    wake.notify();
                     match reply_rx.recv_timeout(Duration::from_secs(2)) {
                         Ok(Ok(())) => serde_json::json!({"ok": true}),
                         Ok(Err(err)) => serde_json::json!({"ok": false, "error": err}),

@@ -116,6 +116,8 @@ STARSHIP_PROFILE="cluster"
 STARSHIP_DISPLAY_FLAG="--drm"
 STARSHIP_VEHICLE_LOCAL_SOCKET="/run/starship-vehicle/vehicle.sock"
 STARSHIP_VEHICLE_OPENRC_SERVICE="starship-vehicled"
+export MESA_LOADER_DRIVER_OVERRIDE="zink"
+export GALLIUM_DRIVER="zink"
 EOF
 else
     cat > "${STAGE}/etc/conf.d/starship-vehicled" <<'EOF'
@@ -127,6 +129,8 @@ EOF
 STARSHIP_PROFILE="infotainment"
 STARSHIP_DISPLAY_FLAG="--drm"
 STARSHIP_VEHICLE_LOCAL_SOCKET="/run/starship-vehicle/vehicle.sock"
+export MESA_LOADER_DRIVER_OVERRIDE="zink"
+export GALLIUM_DRIVER="zink"
 EOF
 fi
 
@@ -164,7 +168,7 @@ trap report_fail EXIT
 
 ALPINE_VER="$(cut -d. -f1,2 /etc/alpine-release)"
 cat > /etc/apk/repositories <<REPO
-https://dl-cdn.alpinelinux.org/alpine/v${ALPINE_VER}/main
+https://dl-cdn.alpinux.org/alpine/v${ALPINE_VER}/main
 https://dl-cdn.alpinelinux.org/alpine/v${ALPINE_VER}/community
 REPO
 
@@ -189,9 +193,16 @@ apk add --no-cache \
     weston-backend-headless \
     mesa-dri-gallium \
     mesa-egl \
+    mesa-vulkan-virtio \
+    vulkan-loader \
     wayland-libs-egl \
     wayland-libs-client \
     libxkbcommon \
+    libstdc++ \
+    qt6-qtbase \
+    qt6-qtbase-wayland \
+    qt6-qtdeclarative \
+    qt6-qtwayland \
     font-dejavu \
     fontconfig \
     openssh-server \
@@ -251,10 +262,7 @@ PermitRootLogin prohibit-password
 PubkeyAuthentication yes
 SSH
 if [ -f /etc/ssh/sshd_config ] && ! grep -q '^Include /etc/ssh/sshd_config.d' /etc/ssh/sshd_config; then
-    printf '
-PermitRootLogin prohibit-password
-PubkeyAuthentication yes
-' >> /etc/ssh/sshd_config
+    printf '\nPermitRootLogin prohibit-password\nPubkeyAuthentication yes\n' >> /etc/ssh/sshd_config
 fi
 
 sed -i 's/-g seat //' /etc/init.d/seatd || true
