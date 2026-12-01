@@ -1,0 +1,27 @@
+[package]
+name = "starship-api-examples"
+description = "Infotainment API Examples app and sandboxed cluster widget demo"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "starship-api-examples"
+path = "src/main.rs"
+
+[[bin]]
+name = "starship-example-widget"
+path = "src/bin/example_widget.rs"
+
+[dependencies]
+libc = "0.2"
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+starship-common.workspace = true
+starship-protocol.workspace = true
+
+[build-dependencies]
+cc = "1.2"
+pkg-config = "0.3"

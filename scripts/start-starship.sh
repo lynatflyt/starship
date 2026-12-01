@@ -32,10 +32,12 @@ build() {
 }
 
 if [ "$profile" = infotainment ]; then
-    build
+    build -p starship-api-examples
     vehicled_role=infotainment
 else
-    if [ "${2:-}" = --protostar ]; then
+    if [ "$profile" = both ]; then
+        build -p starship-shell -p starship-api-examples
+    elif [ "${2:-}" = --protostar ]; then
         build -p starship-shell -p protostar-bench
     else
         build -p starship-shell

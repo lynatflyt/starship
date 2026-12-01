@@ -59,6 +59,8 @@ echo "Building Alpine musl binaries (${CARGO_PROFILE_MODE}) for ${PROFILE}..."
 BIN_PKGS=(-p starship-compositor -p starship-placeholder -p starship-vehicled)
 if [ "${PROFILE}" = "cluster" ]; then
     BIN_PKGS+=(-p starship-shell)
+else
+    BIN_PKGS+=(-p starship-api-examples)
 fi
 ./scripts/build-alpine-musl.sh "${CARGO_PROFILE_ARGS[@]}" "${BIN_PKGS[@]}"
 ./scripts/build-alpine-musl.sh "${CARGO_PROFILE_ARGS[@]}" -p starshipd --features dev-reload
@@ -103,8 +105,12 @@ cp "${MUSL_BIN_DIR}/starship-placeholder" "${STAGE}/usr/local/bin/starship-place
 cp "${MUSL_BIN_DIR}/starship-vehicled" "${STAGE}/usr/local/bin/starship-vehicled"
 if [ "${PROFILE}" = "cluster" ]; then
     cp "${MUSL_BIN_DIR}/starship-shell" "${STAGE}/usr/local/bin/starship-shell"
-    cp "config/cluster-vehicle-policy.json" "${STAGE}/etc/starship/vehicle-policy.json"
+    cp "config/qemu-cluster-vehicle-policy.json" "${STAGE}/etc/starship/vehicle-policy.json"
     cp "deploy/udev/99-starship-protostar.rules" "${STAGE}/etc/udev/rules.d/99-starship-protostar.rules"
+else
+    cp "${MUSL_BIN_DIR}/starship-api-examples" "${STAGE}/usr/local/bin/starship-api-examples"
+    cp "${MUSL_BIN_DIR}/starship-example-widget" "${STAGE}/usr/local/bin/starship-example-widget"
+    cp "config/qemu-infotainment-vehicle-policy.json" "${STAGE}/etc/starship/vehicle-policy.json"
 fi
 chmod 0755 "${STAGE}/usr/local/bin/"*
 
@@ -123,6 +129,7 @@ STARSHIP_PROFILE="cluster"
 STARSHIP_VEHICLED_USER="starship-cluster-vehicled"
 STARSHIP_VEHICLE_LOCAL_SOCKET="/run/starship-vehicle/vehicle.sock"
 STARSHIP_VEHICLE_POLICY="/etc/starship/vehicle-policy.json"
+STARSHIP_VEHICLE_BOARD_SOCKET="/run/starship-vehicle/board.sock"
 STARSHIP_PROTOSTAR_DEVICE="/dev/ttyUSB0"
 EOF
     cat > "${STAGE}/etc/conf.d/starshipd" <<'EOF'
@@ -130,6 +137,7 @@ STARSHIP_PROFILE="cluster"
 STARSHIP_DISPLAY_FLAG="--drm"
 STARSHIP_VEHICLE_LOCAL_SOCKET="/run/starship-vehicle/vehicle.sock"
 STARSHIP_VEHICLE_OPENRC_SERVICE="starship-vehicled"
+STARSHIP_WIDGET_BOARD_SOCKET="/run/starship/widget-board.sock"
 export MESA_LOADER_DRIVER_OVERRIDE="zink"
 export GALLIUM_DRIVER="zink"
 EOF
@@ -138,11 +146,14 @@ else
 STARSHIP_PROFILE="infotainment"
 STARSHIP_VEHICLED_USER="starship-infotainment-vehicled"
 STARSHIP_VEHICLE_LOCAL_SOCKET="/run/starship-vehicle/vehicle.sock"
+STARSHIP_VEHICLE_POLICY="/etc/starship/vehicle-policy.json"
+STARSHIP_VEHICLE_BOARD_SOCKET="/run/starship-vehicle/board.sock"
 EOF
     cat > "${STAGE}/etc/conf.d/starshipd" <<'EOF'
 STARSHIP_PROFILE="infotainment"
 STARSHIP_DISPLAY_FLAG="--drm"
 STARSHIP_VEHICLE_LOCAL_SOCKET="/run/starship-vehicle/vehicle.sock"
+STARSHIP_WIDGET_BOARD_SOCKET="/run/starship/widget-board.sock"
 export MESA_LOADER_DRIVER_OVERRIDE="zink"
 export GALLIUM_DRIVER="zink"
 EOF
@@ -278,6 +289,7 @@ ensure_user 10002 10002 starship-cluster-vehicled starship-cluster-vehicled
 ensure_user 10003 10003 starship-cluster-ui starship-cluster-ui
 ensure_user 10004 10004 starship-display starship-display
 ensure_user 10005 10005 starship-infotainment-vehicled starship-infotainment-vehicled
+ensure_user 10007 10007 starship-infotainment-ui starship-infotainment-ui
 addgroup starship-cluster-vehicled starship-vehicle-clients 2>/dev/null || true
 addgroup starship-cluster-ui starship-vehicle-clients 2>/dev/null || true
 
@@ -293,8 +305,25 @@ cat > /etc/ssh/sshd_config.d/99-starship-dev.conf <<'SSH'
 PermitRootLogin prohibit-password
 PubkeyAuthentication yes
 SSH
+# OpenSSH uses the TCP direction setting for StreamLocal channels too.
+if [ "${PROFILE}" = cluster ]; then
+    cat > /etc/ssh/sshd_config.d/90-starship-board-link.conf <<'SSH'
+Match User root
+    AllowTcpForwarding local
+    AllowStreamLocalForwarding local
+Match all
+SSH
+else
+    cat > /etc/ssh/sshd_config.d/90-starship-board-link.conf <<'SSH'
+Match User root
+    AllowTcpForwarding remote
+    AllowStreamLocalForwarding remote
+    PermitListen none
+Match all
+SSH
+fi
 if [ -f /etc/ssh/sshd_config ] && ! grep -q '^Include /etc/ssh/sshd_config.d' /etc/ssh/sshd_config; then
-    printf '\nPermitRootLogin prohibit-password\nPubkeyAuthentication yes\n' >> /etc/ssh/sshd_config
+    sed -i '1i Include /etc/ssh/sshd_config.d/*.conf' /etc/ssh/sshd_config
 fi
 
 # Load only the modules Starship needs during early boot (before default runlevel).

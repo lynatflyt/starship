@@ -11,6 +11,10 @@ dev-reload = []
 [dependencies]
 anyhow.workspace = true
 libc = "0.2"
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
 starship-common.workspace = true
+starship-protocol.workspace = true
 tempfile = "3"
-tokio = { workspace = true, features = ["io-util", "net", "process", "signal", "time"] }
+tokio = { workspace = true, features = ["io-util", "net", "process", "signal", "sync", "time"] }

@@ -34,72 +34,138 @@ Window {
     height: 420
     title: "Cluster"
     flags: Qt.Window | Qt.FramelessWindowHint
-    color: "#111922"
+    // Center 60% remains transparent so ephemeral ClusterWidget surfaces render underneath trusted UI.
+    color: "transparent"
 
-    Column {
-        anchors.centerIn: parent
-        width: Math.max(0, parent.width - 48)
-        spacing: 12
+    // Left trusted cluster rail (20% width)
+    Rectangle {
+        id: leftRail
+        anchors.top: parent.top
+        anchors.bottom: parent.bottom
+        anchors.left: parent.left
+        width: Math.round(parent.width * 0.20)
+        color: "#111922"
 
-        Text {
-            width: parent.width
-            text: clusterModel.feedStatus
-            color: "#a8b7c6"
-            font.pixelSize: 15
-            horizontalAlignment: Text.AlignHCenter
-            elide: Text.ElideRight
+        Rectangle {
+            anchors.top: parent.top
+            anchors.bottom: parent.bottom
+            anchors.right: parent.right
+            width: 1
+            color: "#223244"
         }
-        Text {
-            width: parent.width
-            text: clusterModel.adapter
-            color: "#e7edf4"
-            font.pixelSize: 26
-            horizontalAlignment: Text.AlignHCenter
-            elide: Text.ElideRight
+
+        Column {
+            anchors.centerIn: parent
+            width: Math.max(0, parent.width - 24)
+            spacing: 14
+
+            Text {
+                width: parent.width
+                text: clusterModel.feedStatus
+                color: "#a8b7c6"
+                font.pixelSize: 13
+                horizontalAlignment: Text.AlignHCenter
+                wrapMode: Text.WordWrap
+            }
+            Text {
+                width: parent.width
+                text: clusterModel.speed
+                color: "#e7edf4"
+                font.pixelSize: 34
+                font.bold: true
+                horizontalAlignment: Text.AlignHCenter
+                elide: Text.ElideRight
+            }
+            Text {
+                width: parent.width
+                text: clusterModel.rpm
+                color: "#a8b7c6"
+                font.pixelSize: 18
+                horizontalAlignment: Text.AlignHCenter
+                wrapMode: Text.WordWrap
+            }
         }
-        Text {
-            width: parent.width
-            text: clusterModel.details
-            color: "#a8b7c6"
-            font.pixelSize: 15
-            horizontalAlignment: Text.AlignHCenter
-            elide: Text.ElideRight
+    }
+
+    // Center trusted frame hairline around the 60% ClusterWidget viewport
+    Rectangle {
+        anchors.top: parent.top
+        anchors.bottom: parent.bottom
+        anchors.left: leftRail.right
+        anchors.right: rightRail.left
+        color: "transparent"
+        border.color: "#1d2a38"
+        border.width: 1
+    }
+
+    // Right trusted cluster rail (20% width)
+    Rectangle {
+        id: rightRail
+        anchors.top: parent.top
+        anchors.bottom: parent.bottom
+        anchors.right: parent.right
+        width: Math.round(parent.width * 0.20)
+        color: "#111922"
+
+        Rectangle {
+            anchors.top: parent.top
+            anchors.bottom: parent.bottom
+            anchors.left: parent.left
+            width: 1
+            color: "#223244"
         }
-        Text {
-            width: parent.width
-            text: clusterModel.capabilities
-            color: "#a8b7c6"
-            font.pixelSize: 15
-            horizontalAlignment: Text.AlignHCenter
-            wrapMode: Text.WordWrap
-        }
-        Text {
-            width: parent.width
-            text: clusterModel.speed
-            color: "#e7edf4"
-            font.pixelSize: 56
-            horizontalAlignment: Text.AlignHCenter
-        }
-        Text {
-            width: parent.width
-            text: clusterModel.door
-            color: clusterModel.doorOpen ? "#ffb86e" : "#e7edf4"
-            font.pixelSize: 23
-            horizontalAlignment: Text.AlignHCenter
-        }
-        Text {
-            width: parent.width
-            text: clusterModel.rpm
-            color: "#e7edf4"
-            font.pixelSize: 23
-            horizontalAlignment: Text.AlignHCenter
-        }
-        Text {
-            width: parent.width
-            text: clusterModel.driverLock
-            color: "#e7edf4"
-            font.pixelSize: 23
-            horizontalAlignment: Text.AlignHCenter
+
+        Column {
+            anchors.centerIn: parent
+            width: Math.max(0, parent.width - 24)
+            spacing: 12
+
+            Text {
+                width: parent.width
+                text: clusterModel.door
+                color: clusterModel.doorOpen ? "#ffb86e" : "#e7edf4"
+                font.pixelSize: 16
+                font.bold: true
+                horizontalAlignment: Text.AlignHCenter
+                wrapMode: Text.WordWrap
+            }
+            Text {
+                width: parent.width
+                text: clusterModel.driverLock
+                color: "#e7edf4"
+                font.pixelSize: 15
+                horizontalAlignment: Text.AlignHCenter
+                wrapMode: Text.WordWrap
+            }
+            Rectangle {
+                width: parent.width
+                height: 1
+                color: "#223244"
+            }
+            Text {
+                width: parent.width
+                text: clusterModel.adapter
+                color: "#e7edf4"
+                font.pixelSize: 16
+                horizontalAlignment: Text.AlignHCenter
+                wrapMode: Text.WordWrap
+            }
+            Text {
+                width: parent.width
+                text: clusterModel.details
+                color: "#a8b7c6"
+                font.pixelSize: 12
+                horizontalAlignment: Text.AlignHCenter
+                wrapMode: Text.WordWrap
+            }
+            Text {
+                width: parent.width
+                text: clusterModel.capabilities
+                color: "#7f93a8"
+                font.pixelSize: 11
+                horizontalAlignment: Text.AlignHCenter
+                wrapMode: Text.WordWrap
+            }
         }
     }
 }

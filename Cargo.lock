@@ -1393,8 +1393,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "starship-api-examples"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "libc",
+ "pkg-config",
+ "serde",
+ "serde_json",
+ "sha2",
+ "starship-common",
+ "starship-protocol",
+]
+
+[[package]]
 name = "starship-common"
 version = "0.1.0"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "starship-compositor"
@@ -1451,7 +1468,11 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "libc",
+ "serde",
+ "serde_json",
+ "sha2",
  "starship-common",
+ "starship-protocol",
  "tempfile",
  "tokio",
 ]

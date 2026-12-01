@@ -34,12 +34,21 @@ use smithay::{
         shm::{ShmHandler, ShmState},
     },
 };
-use starship_common::launch::AppletRole;
-use std::{collections::HashMap, sync::LazyLock};
+use starship_common::{
+    launch::AppletRole,
+    widget_ctl::{CompositorCtlEvent, WidgetDropCause},
+};
+use std::{
+    collections::HashMap,
+    sync::LazyLock,
+    time::{Duration, Instant},
+};
 use tracing::{debug, info, warn};
 
 static DEFAULT_CLIENT_STATE: LazyLock<CompositorClientState> =
     LazyLock::new(CompositorClientState::default);
+
+const MAX_WIDGET_COMMITS_PER_SEC: u32 = 240;
 
 /// Main compositor state struct
 pub struct Starship {
@@ -70,6 +79,14 @@ pub struct Starship {
     pub output: Option<Output>,
     pub window_roles: HashMap<ObjectId, AppletRole>,
     has_quick_settings: bool,
+
+    /// Ephemeral ClusterWidget lifecycle & anti-flood state
+    pub widget_client: Option<Client>,
+    pub widget_attached: bool,
+    pub widget_presented_pid: Option<i32>,
+    widget_commit_window_start: Instant,
+    widget_commits_in_window: u32,
+    pub pending_widget_events: Vec<CompositorCtlEvent>,
 }
 
 impl Starship {
@@ -113,6 +130,12 @@ impl Starship {
             output: None,
             window_roles: HashMap::new(),
             has_quick_settings,
+            widget_client: None,
+            widget_attached: false,
+            widget_presented_pid: None,
+            widget_commit_window_start: Instant::now(),
+            widget_commits_in_window: 0,
+            pending_widget_events: Vec::new(),
         }
     }
 
@@ -133,12 +156,23 @@ impl Starship {
         } else {
             0
         };
-        let (y, height) = match role {
-            AppletRole::StatusBar => (0, status),
-            AppletRole::QuickSettings => (height - settings, settings),
-            AppletRole::MainContent => (status, height - status - settings),
-        };
-        Rectangle::new((0, y).into(), (width, height).into())
+        match role {
+            AppletRole::StatusBar => Rectangle::new((0, 0).into(), (width, status).into()),
+            AppletRole::QuickSettings => {
+                Rectangle::new((0, height - settings).into(), (width, settings).into())
+            }
+            AppletRole::MainContent => Rectangle::new(
+                (0, status).into(),
+                (width, height - status - settings).into(),
+            ),
+            AppletRole::ClusterWidget => {
+                // Allocate 60% of the display width centered in the main zone, rendered under everything.
+                let main_h = (height - status - settings).max(1);
+                let widget_w = ((width * 60) / 100).max(1);
+                let widget_x = (width - widget_w) / 2;
+                Rectangle::new((widget_x, status).into(), (widget_w, main_h).into())
+            }
+        }
     }
 
     pub fn layout_windows(&mut self) {
@@ -156,14 +190,72 @@ impl Starship {
         }
     }
 
+    pub fn detach_widget(&mut self, emit_disconnected: bool) {
+        let widget_windows: Vec<_> = self
+            .space
+            .elements()
+            .filter(|window| {
+                window
+                    .toplevel()
+                    .and_then(|t| self.window_roles.get(&t.wl_surface().id()))
+                    .is_some_and(|role| role.is_widget())
+            })
+            .cloned()
+            .collect();
+        for window in widget_windows {
+            if let Some(toplevel) = window.toplevel() {
+                toplevel.send_close();
+                self.window_roles.remove(&toplevel.wl_surface().id());
+            }
+            self.space.unmap_elem(&window);
+        }
+        if let Some(client) = self.widget_client.take() {
+            client.kill(
+                &self.display_handle,
+                smithay::reexports::wayland_server::backend::protocol::ProtocolError {
+                    code: 0,
+                    object_id: 0,
+                    object_interface: "wl_display".to_owned(),
+                    message: "cluster widget detached".to_owned(),
+                },
+            );
+        }
+        if self.widget_attached && emit_disconnected {
+            self.pending_widget_events
+                .push(CompositorCtlEvent::Disconnected);
+        }
+        self.widget_attached = false;
+        self.widget_presented_pid = None;
+        self.widget_commits_in_window = 0;
+    }
+
     pub fn surface_under(
         &self,
         pos: Point<f64, Logical>,
     ) -> Option<(WlSurface, Point<f64, Logical>)> {
-        let (window, window_loc) = self.space.element_under(pos)?;
-        let (surface, surface_loc) =
-            window.surface_under(pos - window_loc.to_f64(), WindowSurfaceType::ALL)?;
-        Some((surface, (window_loc + surface_loc).to_f64()))
+        // Never route pointer or touch input to ephemeral ClusterWidget surfaces.
+        for window in self.space.elements().rev() {
+            let Some(toplevel) = window.toplevel() else {
+                continue;
+            };
+            if self
+                .window_roles
+                .get(&toplevel.wl_surface().id())
+                .is_some_and(|role| role.is_widget())
+            {
+                continue;
+            }
+            let Some(window_loc) = self.space.element_location(window) else {
+                continue;
+            };
+            let local_pos = pos - window_loc.to_f64();
+            if let Some((surface, surface_loc)) =
+                window.surface_under(local_pos, WindowSurfaceType::ALL)
+            {
+                return Some((surface, (window_loc + surface_loc).to_f64()));
+            }
+        }
+        None
     }
 }
 
@@ -179,6 +271,31 @@ impl CompositorHandler for Starship {
     }
 
     fn commit(&mut self, surface: &WlSurface) {
+        let is_widget = surface
+            .client()
+            .and_then(|client| {
+                client
+                    .get_data::<ClientState>()
+                    .map(|data| data.role.is_widget())
+            })
+            .unwrap_or(false);
+
+        if is_widget {
+            let now = Instant::now();
+            if now.duration_since(self.widget_commit_window_start) >= Duration::from_secs(1) {
+                self.widget_commit_window_start = now;
+                self.widget_commits_in_window = 0;
+            }
+            self.widget_commits_in_window += 1;
+            if self.widget_commits_in_window > MAX_WIDGET_COMMITS_PER_SEC {
+                warn!("ClusterWidget exceeded commit rate ceiling; dropping client");
+                self.pending_widget_events
+                    .push(CompositorCtlEvent::Dropped(WidgetDropCause::CommitFlood));
+                self.detach_widget(false);
+                return;
+            }
+        }
+
         on_commit_buffer_handler::<Self>(surface);
         for window in self.space.elements() {
             if window
@@ -281,6 +398,19 @@ impl XdgShellHandler for Starship {
         else {
             return;
         };
+        if role.is_widget() {
+            // Only allow one widget toplevel at a time; ignore additional toplevels from the widget.
+            let already_has_widget = self
+                .window_roles
+                .values()
+                .any(|existing| existing.is_widget());
+            if already_has_widget {
+                warn!("ClusterWidget attempted to open a second toplevel; closing extra surface");
+                surface.send_close();
+                return;
+            }
+            self.widget_client = surface.wl_surface().client();
+        }
         let geometry = self.role_geometry(role);
         surface.with_pending_state(|state| state.size = Some(geometry.size));
         surface.send_configure();
@@ -291,7 +421,7 @@ impl XdgShellHandler for Starship {
     }
 
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
-        self.window_roles.remove(&surface.wl_surface().id());
+        let removed_role = self.window_roles.remove(&surface.wl_surface().id());
         let window = self
             .space
             .elements()
@@ -303,6 +433,13 @@ impl XdgShellHandler for Starship {
             .cloned();
         if let Some(window) = window {
             self.space.unmap_elem(&window);
+        }
+        if removed_role.is_some_and(|role| role.is_widget()) && self.widget_attached {
+            self.widget_attached = false;
+            self.widget_presented_pid = None;
+            self.widget_client = None;
+            self.pending_widget_events
+                .push(CompositorCtlEvent::Disconnected);
         }
     }
 
@@ -333,8 +470,6 @@ impl XdgShellHandler for Starship {
 impl XdgDecorationHandler for Starship {
     fn new_decoration(&mut self, toplevel: ToplevelSurface) {
         use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode;
-        // Request server-side decorations (no client-side title bars)
-        // Since we don't draw any decorations either, windows will be completely undecorated
         toplevel.with_pending_state(|state| {
             state.decoration_mode = Some(Mode::ServerSide);
         });
@@ -348,7 +483,6 @@ impl XdgDecorationHandler for Starship {
         _mode: smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode,
     ) {
         use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode;
-        // Always force server-side decorations regardless of client request
         toplevel.with_pending_state(|state| {
             state.decoration_mode = Some(Mode::ServerSide);
         });
@@ -357,7 +491,6 @@ impl XdgDecorationHandler for Starship {
 
     fn unset_mode(&mut self, toplevel: ToplevelSurface) {
         use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode;
-        // Default to server-side decorations
         toplevel.with_pending_state(|state| {
             state.decoration_mode = Some(Mode::ServerSide);
         });

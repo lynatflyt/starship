@@ -55,9 +55,14 @@ For testing closer to production (real `/dev/ttyUSB0`, `virtio-gpu-gl` Venus/Zin
    ```sh
    make qemu-push BIN=starship-shell
    make qemu-push BIN=starshipd PROFILE=infotainment
+   make qemu-push BIN=starship-api-examples
    ```
 
    `starshipd` only enables its `dev-reload` Unix socket when built with `--features dev-reload` (enabled in dev VMs and when pushing `starshipd`). Production release builds omit `dev-reload`.
+
+   API Examples is the default infotainment app. Its push installs both the radio app and the dash widget. Binary pushes go to the running guest’s development overlay. To include the binaries and board-link settings in fresh boot images, run `make setup-dev-cluster` and `make setup-dev-infotainment`.
+
+   With current dev images, `make both` links the guests’ widget and vehicle sockets over SSH. When starting the guests separately, run `./scripts/link-qemu-boards.sh` while both are up and leave it running. The cluster’s SSH server allows local forwarding for the dev root key, and the infotainment server allows remote Unix-socket forwarding. The development vehicle policy lets the radio read the filtered cluster feed. Live readings require the ProtoStar adapter or simulator.
 
 ## Attach the host-side ProtoStar simulator
 
@@ -154,7 +159,7 @@ Isolated launches enable `STARSHIP_ISOLATE_USERS=1`. Compose limits the root pro
 | Weston and Starship compositor | `10004` |
 | Infotainment Vehicled | `10005` |
 
-The visualizer and vehicle daemons use vehicle-client GID `10006`. The local vehicle socket uses mode `0660`, and `starship-vehicled` still checks the peer UID for each grant. The container's cluster policy grants UID `10003` speed, driver-door status, and adapter details. Default infotainment grants no local vehicle access. Local desktop runs use the existing single-account bench configuration.
+The cluster UI, infotainment UI, and vehicle daemons use vehicle-client GID `10006`. The local vehicle socket uses mode `0660`, and `starship-vehicled` checks the peer UID for each grant. The container's cluster policy grants UID `10003` speed, driver-door status, and adapter details. The QEMU infotainment policy grants UID `10007` read access to the filtered board feed. The default infotainment container grants no local vehicle access. Local desktop runs use the existing single-account bench configuration.
 
 On Linux, run `STARSHIP_ISOLATE_USERS=1 ./scripts/test-startup.sh /path/to/bin` as root with Weston installed to exercise mixed-UID startup and verify socket access. The binaries and their parent directories must be accessible to the service accounts.
 

@@ -1,9 +1,11 @@
 #[cfg(feature = "dev-reload")]
 mod dev_reload;
 mod identity;
+mod widget;
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use starship_common::launch::{AppletRole, READY_FILE};
+use starship_protocol::widget_ipc::{WIDGET_BOARD_SOCKET, WIDGET_HOST_SOCKET};
 use std::{
     env, fs, io,
     os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt},
@@ -137,7 +139,14 @@ impl Applet {
         Ok(())
     }
 
-    fn poll(&mut self, runtime: &Path, bin_dir: &Path, vehicle_socket: &Path, display_mode: DisplayMode) -> Result<()> {
+    fn poll(
+        &mut self,
+        runtime: &Path,
+        bin_dir: &Path,
+        vehicle_socket: &Path,
+        widget_host_socket: Option<&Path>,
+        display_mode: DisplayMode,
+    ) -> Result<()> {
         let now = Instant::now();
         if let Some(app) = self.running.as_mut() {
             let pid = app.child.child.id();
@@ -188,6 +197,11 @@ impl Applet {
                 .env_remove("STARSHIP_VEHICLE_BENCH")
                 .env_remove("DBUS_SESSION_BUS_ADDRESS")
                 .env_remove("DBUS_SYSTEM_BUS_ADDRESS");
+            if let Some(host_sock) = widget_host_socket.filter(|_| self.role == AppletRole::MainContent) {
+                command.env("STARSHIP_WIDGET_HOST_SOCKET", host_sock);
+            } else {
+                command.env_remove("STARSHIP_WIDGET_HOST_SOCKET");
+            }
             if display_mode == DisplayMode::Headless {
                 command
                     .env("LIBGL_ALWAYS_SOFTWARE", "1")
@@ -201,7 +215,7 @@ impl Applet {
                     .env("XDG_RUNTIME_DIR", app_runtime)
                     .env("WAYLAND_DISPLAY", display)
                     .env_remove("STARSHIP_VEHICLE_LOCAL_SOCKET");
-                if uid == identity::CLUSTER_UI {
+                if matches!(uid, identity::CLUSTER_UI | identity::INFOTAINMENT_UI) {
                     command.env("STARSHIP_VEHICLE_LOCAL_SOCKET", vehicle_socket);
                 }
             }
@@ -378,10 +392,10 @@ async fn run(
         )?;
         identity::directory(&outer_runtime, identity::DISPLAY, identity::DISPLAY, 0o700)?;
         for app in &mut applets {
-            let uid = if profile == "cluster" && app.role == AppletRole::MainContent {
-                identity::CLUSTER_UI
-            } else {
-                identity::USERLAND
+            let uid = match (profile, app.role) {
+                ("cluster", AppletRole::MainContent) => identity::CLUSTER_UI,
+                ("infotainment", AppletRole::MainContent) => identity::INFOTAINMENT_UI,
+                _ => identity::USERLAND,
             };
             app.uid = Some(uid);
             identity::directory(
@@ -491,6 +505,53 @@ async fn run(
     let mut last_vehicle_openrc_state = None;
     let mut last_systemd_poll = Instant::now() - SYSTEMD_POLL_INTERVAL;
 
+    let widget_board_socket = env::var_os("STARSHIP_WIDGET_BOARD_SOCKET")
+        .map(PathBuf::from)
+        .or_else(|| {
+            if options.both {
+                runtime.parent().map(|parent| parent.join(WIDGET_BOARD_SOCKET))
+            } else if profile == "cluster" {
+                Some(runtime.join(WIDGET_BOARD_SOCKET))
+            } else {
+                None
+            }
+        });
+    let widget_host_socket = env::var_os("STARSHIP_WIDGET_HOST_SOCKET")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| runtime.join(WIDGET_HOST_SOCKET));
+
+    let widget_task = match profile {
+        "cluster" => {
+            let dr = display_runtime.clone();
+            let bs = widget_board_socket.expect("cluster widget board socket");
+            let isolate = options.isolate;
+            let headless = options.display_mode == DisplayMode::Headless;
+            tokio::spawn(async move {
+                if let Err(err) = widget::run_cluster_widget_supervisor(dr, bs, isolate, headless).await {
+                    eprintln!("Cluster widget supervisor failed: {err:#}");
+                }
+            })
+        }
+        "infotainment" => {
+            let hs = widget_host_socket.clone();
+            let bs = widget_board_socket;
+            let isolate = options.isolate;
+            tokio::spawn(async move {
+                if let Err(err) = widget::run_infotainment_widget_host(hs, bs, isolate).await {
+                    eprintln!("Infotainment widget host failed: {err:#}");
+                }
+            })
+        }
+        _ => unreachable!(),
+    };
+    struct AbortOnDrop(tokio::task::JoinHandle<()>);
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    let _widget_guard = AbortOnDrop(widget_task);
+
     let mut healthy = false;
     let mut tick = tokio::time::interval(Duration::from_millis(100));
     loop {
@@ -542,8 +603,15 @@ async fn run(
                 poll_openrc_service(service, &mut last_vehicle_openrc_state).await;
             }
         }
+        let host_sock_ref = (profile == "infotainment").then_some(widget_host_socket.as_path());
         for app in &mut applets {
-            app.poll(&display_runtime, options.bin_dir, &vehicle_socket, options.display_mode)?;
+            app.poll(
+                &display_runtime,
+                options.bin_dir,
+                &vehicle_socket,
+                host_sock_ref,
+                options.display_mode,
+            )?;
         }
         let ready = applets.iter().all(Applet::ready);
         if ready != healthy {
@@ -581,7 +649,7 @@ fn applets(profile: &str) -> Result<Vec<Applet>> {
                 placeholder,
                 Some("Quick settings"),
             ),
-            Applet::new(AppletRole::MainContent, placeholder, Some("Infotainment")),
+            Applet::new(AppletRole::MainContent, "starship-api-examples", None),
         ]),
         _ => bail!("unknown machine profile {profile}"),
     }

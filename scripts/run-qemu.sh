@@ -24,15 +24,16 @@ if [ "${TARGET}" = "both" ]; then
 
     cluster_pid=""
     infotainment_pid=""
+    board_link_pid=""
     cleanup() {
         local status=$?
         trap - EXIT
-        for pid in "${cluster_pid}" "${infotainment_pid}"; do
+        for pid in "${board_link_pid}" "${cluster_pid}" "${infotainment_pid}"; do
             if [ -n "${pid}" ] && kill -0 "${pid}" 2>/dev/null; then
                 kill -TERM "${pid}" 2>/dev/null || true
             fi
         done
-        for pid in "${cluster_pid}" "${infotainment_pid}"; do
+        for pid in "${board_link_pid}" "${cluster_pid}" "${infotainment_pid}"; do
             if [ -n "${pid}" ]; then
                 wait "${pid}" 2>/dev/null || true
             fi
@@ -47,6 +48,9 @@ if [ "${TARGET}" = "both" ]; then
     cluster_pid=$!
     STARSHIP_QEMU_IMAGE="${INFOTAINMENT_IMG}" "$0" infotainment &
     infotainment_pid=$!
+
+    ./scripts/link-qemu-boards.sh &
+    board_link_pid=$!
 
     wait -n "${cluster_pid}" "${infotainment_pid}"
     exit $?

@@ -9,7 +9,9 @@ use smithay::{
         renderer::{
             damage::OutputDamageTracker,
             element::{
-                solid::SolidColorRenderElement, surface::WaylandSurfaceRenderElement,
+                solid::SolidColorRenderElement,
+                surface::WaylandSurfaceRenderElement,
+                utils::CropRenderElement,
                 AsRenderElements, Element, Id, Kind, RenderElement,
             },
             gles::{GlesError, GlesFrame, GlesRenderer},
@@ -29,11 +31,20 @@ use smithay::{
     utils::{Logical, Physical, Point, Rectangle, Scale, Size, Transform, SERIAL_COUNTER},
     wayland::{dmabuf::DmabufFeedbackBuilder, socket::ListeningSocketSource},
 };
-use starship_common::launch::AppletRole;
+use starship_common::{
+    launch::{AppletRole, WIDGET_CTL_SOCKET},
+    widget_ctl::{recv_with_fds, CompositorCtlCmd, CompositorCtlEvent},
+};
 use std::{
     collections::{hash_map::Entry, HashMap},
-    env, fs, io,
-    os::unix::fs::MetadataExt,
+    env, fs,
+    io::{self, Write},
+    os::fd::AsRawFd,
+    os::unix::{
+        fs::MetadataExt,
+        fs::PermissionsExt,
+        net::{UnixListener, UnixStream},
+    },
     path::Path,
     sync::Arc,
     time::Duration,
@@ -44,10 +55,11 @@ use crate::state::{ClientState, Starship};
 
 const FRAME_TIME_MS: u64 = 16;
 
-/// Render element enum that can hold either solid colors or wayland surfaces
+/// Render element enum that can hold solid colors, wayland surfaces, or cropped widget surfaces
 pub enum CompositorRenderElement {
     Solid(SolidColorRenderElement),
     Surface(Box<WaylandSurfaceRenderElement<GlesRenderer>>),
+    CroppedSurface(Box<CropRenderElement<WaylandSurfaceRenderElement<GlesRenderer>>>),
 }
 
 impl Element for CompositorRenderElement {
@@ -55,6 +67,7 @@ impl Element for CompositorRenderElement {
         match self {
             CompositorRenderElement::Solid(e) => e.id(),
             CompositorRenderElement::Surface(e) => e.id(),
+            CompositorRenderElement::CroppedSurface(e) => e.id(),
         }
     }
 
@@ -62,6 +75,7 @@ impl Element for CompositorRenderElement {
         match self {
             CompositorRenderElement::Solid(e) => e.current_commit(),
             CompositorRenderElement::Surface(e) => e.current_commit(),
+            CompositorRenderElement::CroppedSurface(e) => e.current_commit(),
         }
     }
 
@@ -69,6 +83,7 @@ impl Element for CompositorRenderElement {
         match self {
             CompositorRenderElement::Solid(e) => e.geometry(scale),
             CompositorRenderElement::Surface(e) => e.geometry(scale),
+            CompositorRenderElement::CroppedSurface(e) => e.geometry(scale),
         }
     }
 
@@ -76,6 +91,7 @@ impl Element for CompositorRenderElement {
         match self {
             CompositorRenderElement::Solid(e) => e.src(),
             CompositorRenderElement::Surface(e) => e.src(),
+            CompositorRenderElement::CroppedSurface(e) => e.src(),
         }
     }
 
@@ -83,6 +99,7 @@ impl Element for CompositorRenderElement {
         match self {
             CompositorRenderElement::Solid(e) => e.transform(),
             CompositorRenderElement::Surface(e) => e.transform(),
+            CompositorRenderElement::CroppedSurface(e) => e.transform(),
         }
     }
 
@@ -90,6 +107,7 @@ impl Element for CompositorRenderElement {
         match self {
             CompositorRenderElement::Solid(e) => e.kind(),
             CompositorRenderElement::Surface(e) => e.kind(),
+            CompositorRenderElement::CroppedSurface(e) => e.kind(),
         }
     }
 }
@@ -119,6 +137,16 @@ impl RenderElement<GlesRenderer> for CompositorRenderElement {
                     opaque_regions,
                 )
             }
+            CompositorRenderElement::CroppedSurface(e) => <CropRenderElement<
+                WaylandSurfaceRenderElement<GlesRenderer>,
+            > as RenderElement<GlesRenderer>>::draw(
+                e,
+                frame,
+                src,
+                dst,
+                damage,
+                opaque_regions,
+            ),
         }
     }
 }
@@ -132,6 +160,133 @@ impl From<SolidColorRenderElement> for CompositorRenderElement {
 impl From<WaylandSurfaceRenderElement<GlesRenderer>> for CompositorRenderElement {
     fn from(e: WaylandSurfaceRenderElement<GlesRenderer>) -> Self {
         CompositorRenderElement::Surface(Box::new(e))
+    }
+}
+
+impl From<CropRenderElement<WaylandSurfaceRenderElement<GlesRenderer>>>
+    for CompositorRenderElement
+{
+    fn from(e: CropRenderElement<WaylandSurfaceRenderElement<GlesRenderer>>) -> Self {
+        CompositorRenderElement::CroppedSurface(Box::new(e))
+    }
+}
+
+fn bind_widget_ctl(runtime: &Path) -> Result<UnixListener> {
+    let ctl_path = runtime.join(WIDGET_CTL_SOCKET);
+    match fs::remove_file(&ctl_path) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        res => res.context("remove stale widget-ctl socket")?,
+    }
+    let listener = UnixListener::bind(&ctl_path).context("bind widget-ctl socket")?;
+    fs::set_permissions(&ctl_path, fs::Permissions::from_mode(0o600))
+        .context("restrict widget-ctl socket permissions")?;
+    listener
+        .set_nonblocking(true)
+        .context("set widget-ctl listener nonblocking")?;
+    Ok(listener)
+}
+
+fn poll_widget_ctl(
+    listener: &UnixListener,
+    ctl_stream: &mut Option<UnixStream>,
+    state: &mut Starship,
+) {
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                if let Err(err) = stream.set_nonblocking(true) {
+                    warn!(%err, "Failed to set widget-ctl client nonblocking");
+                } else {
+                    *ctl_stream = Some(stream);
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+            Err(err) => {
+                warn!(%err, "widget-ctl accept failed");
+                break;
+            }
+        }
+    }
+
+    let mut drop_stream = false;
+    if let Some(stream) = ctl_stream.as_mut() {
+        let mut buf = [0u8; 64];
+        loop {
+            match recv_with_fds(stream.as_raw_fd(), &mut buf) {
+                Ok((0, _)) => {
+                    drop_stream = true;
+                    break;
+                }
+                Ok((n, mut fds)) => {
+                    for &opcode in &buf[..n] {
+                        match CompositorCtlCmd::from_u8(opcode) {
+                            Some(CompositorCtlCmd::AttachWidget) => {
+                                if let Some(fd) = fds.pop() {
+                                    state.detach_widget(false);
+                                    let widget_stream = UnixStream::from(fd);
+                                    let data = ClientState {
+                                        role: AppletRole::ClusterWidget,
+                                        compositor_state: Default::default(),
+                                    };
+                                    match state
+                                        .display_handle
+                                        .insert_client(widget_stream, Arc::new(data))
+                                    {
+                                        Ok(client) => {
+                                            state.widget_client = Some(client);
+                                            state.widget_attached = true;
+                                            state.widget_presented_pid = None;
+                                            info!("Attached ephemeral ClusterWidget client");
+                                        }
+                                        Err(err) => {
+                                            warn!(%err, "Failed to insert ClusterWidget client");
+                                            state
+                                                .pending_widget_events
+                                                .push(CompositorCtlEvent::Disconnected);
+                                        }
+                                    }
+                                } else {
+                                    warn!("AttachWidget missing socket FD");
+                                }
+                            }
+                            Some(CompositorCtlCmd::DetachWidget) => {
+                                state.detach_widget(false);
+                            }
+                            None => {
+                                warn!(opcode, "Unknown widget-ctl command");
+                            }
+                        }
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                Err(err) => {
+                    warn!(%err, "widget-ctl read failed");
+                    drop_stream = true;
+                    break;
+                }
+            }
+        }
+    }
+    if drop_stream {
+        *ctl_stream = None;
+    }
+}
+
+fn flush_widget_ctl_events(ctl_stream: &mut Option<UnixStream>, state: &mut Starship) {
+    if state.pending_widget_events.is_empty() {
+        return;
+    }
+    let Some(stream) = ctl_stream.as_mut() else {
+        state.pending_widget_events.clear();
+        return;
+    };
+    let events: Vec<_> = state.pending_widget_events.drain(..).collect();
+    for event in events {
+        if let Err(err) = stream.write_all(&event.encode()) {
+            warn!(%err, "Failed to write widget-ctl event");
+            *ctl_stream = None;
+            break;
+        }
     }
 }
 
@@ -268,6 +423,9 @@ pub fn run() -> Result<()> {
             .context("register applet listener")?;
     }
 
+    let widget_ctl_listener = bind_widget_ctl(runtime)?;
+    let mut widget_ctl_stream: Option<UnixStream> = None;
+
     state.backend = Some(backend);
 
     let error_elements: HashMap<_, _> = AppletRole::ALL
@@ -280,6 +438,8 @@ pub fn run() -> Result<()> {
     // Main event loop
     let mut running = true;
     while running {
+        poll_widget_ctl(&widget_ctl_listener, &mut widget_ctl_stream, &mut state);
+
         // Dispatch winit events
         winit_event_loop.dispatch_new_events(|event| match event {
             WinitEvent::Resized { size, .. } => {
@@ -365,12 +525,23 @@ pub fn run() -> Result<()> {
         );
         state.backend = Some(backend);
         let visible = visible.context("present compositor frame")?;
-        for (role, pid) in &visible {
-            if presented.get(role) != Some(pid) {
-                fs::write(role.presented(runtime), pid.to_string())
-                    .context("report presented applet")?;
+        for role in AppletRole::ALL {
+            if let Some(pid) = visible.get(&role) {
+                if presented.get(&role) != Some(pid) {
+                    fs::write(role.presented(runtime), pid.to_string())
+                        .context("report presented applet")?;
+                }
             }
         }
+        if let Some(&pid) = visible.get(&AppletRole::ClusterWidget) {
+            if state.widget_presented_pid != Some(pid) && pid > 0 {
+                state.widget_presented_pid = Some(pid);
+                state
+                    .pending_widget_events
+                    .push(CompositorCtlEvent::Presented(pid as u32));
+            }
+        }
+        flush_widget_ctl_events(&mut widget_ctl_stream, &mut state);
         presented = visible;
         display.flush_clients().context("flush Wayland clients")?;
         event_loop
@@ -564,9 +735,13 @@ fn render_frame(
 ) -> Result<HashMap<AppletRole, i32>> {
     let (renderer, mut frame) = backend.bind().context("bind renderer")?;
     let mut render_elements = Vec::new();
+    let mut widget_elements = Vec::new();
     let mut visible = HashMap::new();
 
     for role in failures.keys() {
+        if role.is_widget() {
+            continue;
+        }
         let geometry = state.role_geometry(*role).to_physical_precise_round(1.0);
         render_elements.push(CompositorRenderElement::Solid(
             SolidColorRenderElement::new(
@@ -579,6 +754,10 @@ fn render_frame(
         ));
     }
 
+    let widget_clip = state
+        .role_geometry(AppletRole::ClusterWidget)
+        .to_physical_precise_round(1.0);
+
     for window in state.space.elements().rev() {
         let Some(toplevel) = window.toplevel() else {
             continue;
@@ -587,7 +766,7 @@ fn render_frame(
         let Some(&role) = state.window_roles.get(&surface.id()) else {
             continue;
         };
-        if failures.contains_key(&role) {
+        if !role.is_widget() && failures.contains_key(&role) {
             continue;
         }
         let location = state.space.element_location(window).unwrap_or_default();
@@ -597,16 +776,35 @@ fn render_frame(
             Scale::from(1.0),
             1.0,
         );
-        if !elements.is_empty() {
-            if let Some(credentials) = surface
-                .client()
-                .and_then(|client| client.get_credentials(&state.display_handle).ok())
-            {
-                visible.entry(role).or_insert(credentials.pid);
+        if role.is_widget() {
+            let cropped: Vec<_> = elements
+                .into_iter()
+                .filter_map(|elem| CropRenderElement::from_element(elem, Scale::from(1.0), widget_clip))
+                .collect();
+            if !cropped.is_empty() {
+                if let Some(credentials) = surface
+                    .client()
+                    .and_then(|client| client.get_credentials(&state.display_handle).ok())
+                {
+                    visible.entry(role).or_insert(credentials.pid);
+                }
             }
+            widget_elements.extend(cropped.into_iter().map(CompositorRenderElement::from));
+        } else {
+            if !elements.is_empty() {
+                if let Some(credentials) = surface
+                    .client()
+                    .and_then(|client| client.get_credentials(&state.display_handle).ok())
+                {
+                    visible.entry(role).or_insert(credentials.pid);
+                }
+            }
+            render_elements.extend(elements.into_iter().map(CompositorRenderElement::from));
         }
-        render_elements.extend(elements.into_iter().map(CompositorRenderElement::from));
     }
+
+    // Ephemeral widgets always render underneath all trusted system surfaces.
+    render_elements.extend(widget_elements);
 
     damage_tracker.render_output(
         renderer,

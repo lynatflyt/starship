@@ -27,6 +27,9 @@ start_pre() {
     export XDG_RUNTIME_DIR=/run/starship-vehicle
     export STARSHIP_VEHICLE_LOCAL_SOCKET="${STARSHIP_VEHICLE_LOCAL_SOCKET:-/run/starship-vehicle/vehicle.sock}"
     export STARSHIP_VEHICLE_LOCAL_GROUP_ONLY=1
+    if [ -n "${STARSHIP_VEHICLE_BOARD_SOCKET:-}" ]; then
+        export STARSHIP_VEHICLE_BOARD_SOCKET
+    fi
     if [ -n "${STARSHIP_VEHICLE_POLICY:-}" ]; then
         export STARSHIP_VEHICLE_POLICY
     else

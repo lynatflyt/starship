@@ -1,0 +1,17 @@
+{
+  "local": {
+    "10007": {
+      "read": {
+        "signals": ["vehicle.speed", "doors.driver.ajar", "engine.rpm", "doors.driver.locked"]
+      }
+    }
+  },
+  "board": {
+    "uid": 0,
+    "grant": {
+      "read": {
+        "signals": ["vehicle.speed", "doors.driver.ajar", "engine.rpm", "doors.driver.locked"]
+      }
+    }
+  }
+}

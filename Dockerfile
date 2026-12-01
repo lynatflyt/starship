@@ -7,7 +7,7 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 RUN cargo build --locked --release \
-    -p starshipd -p starship-compositor -p starship-placeholder -p starship-vehicled -p starship-shell
+    -p starshipd -p starship-compositor -p starship-placeholder -p starship-vehicled -p starship-shell -p starship-api-examples
 
 FROM debian:trixie-slim AS runtime
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -32,4 +32,5 @@ ENV STARSHIP_VEHICLE_POLICY=/etc/starship/vehicle-policy.json
 CMD ["cluster", "--headless"]
 
 FROM runtime AS infotainment
+COPY --from=build /src/target/release/starship-api-examples /src/target/release/starship-example-widget /usr/local/bin/
 CMD ["infotainment", "--headless"]

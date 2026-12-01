@@ -4,7 +4,11 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 BIN="${1:?Usage: $0 <binary-name> [cluster|infotainment]}"
-VM_PROFILE="${2:-${STARSHIP_QEMU_PROFILE:-cluster}}"
+DEFAULT_VM_PROFILE=cluster
+if [[ "${BIN}" == starship-api-examples || "${BIN}" == starship-example-widget ]]; then
+    DEFAULT_VM_PROFILE=infotainment
+fi
+VM_PROFILE="${2:-${STARSHIP_QEMU_PROFILE:-${DEFAULT_VM_PROFILE}}}"
 PROFILE="${CARGO_PROFILE:-debug}"
 SSH_HOST="${STARSHIP_SSH_HOST:-root@127.0.0.1}"
 
@@ -30,12 +34,15 @@ SSH_OPTS=(
     -o StrictHostKeyChecking=no
     -o "UserKnownHostsFile=${SSH_KNOWN_HOSTS}"
 )
+if [ -n "${STARSHIP_SSH_CONFIG:-}" ]; then
+    SSH_OPTS+=(-F "${STARSHIP_SSH_CONFIG}")
+fi
 if [ -f "${SSH_KEY}" ]; then
     SSH_OPTS+=(-i "${SSH_KEY}" -o IdentitiesOnly=yes)
 fi
 
 case "${BIN}" in
-    starshipd|starship-compositor|starship-vehicled|starship-shell|starship-placeholder)
+    starshipd|starship-compositor|starship-vehicled|starship-shell|starship-placeholder|starship-api-examples|starship-example-widget)
         ;;
     *)
         echo "Unsupported Starship binary: ${BIN}" >&2
@@ -43,7 +50,15 @@ case "${BIN}" in
         ;;
 esac
 
-CARGO_ARGS=(-p "${BIN}")
+INSTALL_BINS=("${BIN}")
+if [ "${BIN}" = "starship-api-examples" ]; then
+    INSTALL_BINS=(starship-example-widget "${BIN}")
+fi
+if [ "${BIN}" = "starship-example-widget" ]; then
+    CARGO_ARGS=(-p starship-api-examples --bin starship-example-widget)
+else
+    CARGO_ARGS=(-p "${BIN}")
+fi
 case "${PROFILE}" in
     debug)
         ;;
@@ -63,22 +78,41 @@ fi
 QEMU_TARGET="${STARSHIP_QEMU_TARGET:-x86_64-unknown-linux-musl}"
 if [ "${QEMU_TARGET}" = "host" ]; then
     cargo build --locked "${CARGO_ARGS[@]}"
-    LOCAL_BIN="${CARGO_TARGET_DIR:-target}/${PROFILE}/${BIN}"
+    LOCAL_DIR="${CARGO_TARGET_DIR:-target}/${PROFILE}"
 else
     ./scripts/build-alpine-musl.sh "${CARGO_ARGS[@]}"
-    LOCAL_BIN="${CARGO_TARGET_DIR:-target}/${QEMU_TARGET}/${PROFILE}/${BIN}"
+    LOCAL_DIR="${CARGO_TARGET_DIR:-target}/${QEMU_TARGET}/${PROFILE}"
 fi
 
 # 1. Stage on the same overlay filesystem (/usr/local/bin)
-ssh "${SSH_OPTS[@]}" "${SSH_HOST}" "mkdir -p /usr/local/bin/.staging"
-rsync -az -e "ssh ${SSH_OPTS[*]}" "${LOCAL_BIN}" "${SSH_HOST}:/usr/local/bin/.staging/${BIN}.new"
+STAGE=$(ssh "${SSH_OPTS[@]}" "${SSH_HOST}" \
+    'mkdir -p /usr/local/bin/.staging && mktemp -d /usr/local/bin/.staging/push.XXXXXX')
+cleanup() {
+    ssh "${SSH_OPTS[@]}" "${SSH_HOST}" sh -s "${STAGE}" "${INSTALL_BINS[@]}" >/dev/null 2>&1 <<'EOF' || :
+stage="$1"
+shift
+for binary do
+    rm -f -- "${stage}/${binary}"
+done
+rmdir -- "${stage}"
+EOF
+}
+trap cleanup EXIT
+printf -v RSYNC_SSH ' %q' ssh "${SSH_OPTS[@]}"
+SOURCES=("${INSTALL_BINS[@]/#/${LOCAL_DIR}/}")
+rsync -az -e "${RSYNC_SSH# }" "${SOURCES[@]}" "${SSH_HOST}:${STAGE}/"
 
 # 2. Set permissions, rename atomically, and restart only the affected component
-ssh "${SSH_OPTS[@]}" "${SSH_HOST}" sh -s "${BIN}" <<'EOF'
+ssh "${SSH_OPTS[@]}" "${SSH_HOST}" sh -s "${BIN}" "${STAGE}" "${INSTALL_BINS[@]}" <<'EOF'
 set -eu
 BIN="$1"
-chmod 0755 "/usr/local/bin/.staging/${BIN}.new"
-mv -f "/usr/local/bin/.staging/${BIN}.new" "/usr/local/bin/${BIN}"
+stage="$2"
+shift 2
+for binary do
+    chown 0:0 "${stage}/${binary}"
+    chmod 0755 "${stage}/${binary}"
+    mv -f "${stage}/${binary}" "/usr/local/bin/${binary}"
+done
 
 restart_service() {
     svc="$1"
@@ -100,7 +134,9 @@ case "${BIN}" in
         restart_service starship-vehicled
         ;;
     *)
-        STARSHIP_RUNTIME_DIR=/run/starship /usr/local/bin/starshipd dev-reload "${BIN}"
+        if [ "${BIN}" != "starship-example-widget" ]; then
+            STARSHIP_RUNTIME_DIR=/run/starship /usr/local/bin/starshipd dev-reload "${BIN}"
+        fi
         ;;
 esac
 EOF

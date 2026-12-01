@@ -155,7 +155,7 @@ for sock_path, daemon_uid in ((cluster_sock, 10002), (infotainment_sock, 10005))
     assert (endpoint.st_uid, endpoint.st_gid, stat.S_IMODE(endpoint.st_mode)) == (daemon_uid, 10006, 0o660)
 
 for runtime, role, uid in ((cluster, "main", 10003), (cluster, "status", 10001),
-                           (infotainment, "main", 10001), (infotainment, "settings", 10001)):
+                           (infotainment, "main", 10007), (infotainment, "settings", 10001)):
     pid = (runtime / "display" / f"presented-{role}").read_text().strip()
     process = Path(f"/proc/{pid}")
     assert process.stat().st_uid == uid

@@ -23,6 +23,9 @@ start_pre() {
     export STARSHIP_RUNTIME_DIR=/run/starship
     export STARSHIP_ISOLATE_USERS=1
     export STARSHIP_VEHICLE_LOCAL_SOCKET="${STARSHIP_VEHICLE_LOCAL_SOCKET:-/run/starship-vehicle/vehicle.sock}"
+    if [ -n "${STARSHIP_WIDGET_BOARD_SOCKET:-}" ]; then
+        export STARSHIP_WIDGET_BOARD_SOCKET
+    fi
     if [ "${STARSHIP_PROFILE:-cluster}" = "cluster" ]; then
         export STARSHIP_VEHICLE_OPENRC_SERVICE="${STARSHIP_VEHICLE_OPENRC_SERVICE:-starship-vehicled}"
     fi

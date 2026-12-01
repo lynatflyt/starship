@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/protostar-types",
     "crates/protostar-bench",
+    "crates/starship-api-examples",
     "crates/starship-common",
     "crates/starship-protocol",
     "crates/starship-compositor",
