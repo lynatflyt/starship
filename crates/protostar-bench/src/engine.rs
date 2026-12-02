@@ -192,7 +192,9 @@ impl BenchEngine {
         let manifest_pretty = serde_json::to_string_pretty(&manifest_val)?;
 
         let managed = opts.vehicle_socket.is_none() && opts.connect_socket.is_none();
-        let receiver = if opts.cluster {
+        let receiver = if opts.both {
+            "both"
+        } else if opts.cluster {
             "cluster"
         } else if managed {
             "standalone"
@@ -251,6 +253,8 @@ impl BenchEngine {
                 .prefix("protostar-ui-")
                 .tempdir()
                 .context("create managed bench runtime dir")?;
+            fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700))
+                .context("set managed bench runtime dir permissions")?;
             let sock = temp.path().join("vehicle.sock");
             let exe = env::current_exe()?;
             let bin_dir = exe.parent().context("resolve bench binary directory")?;
@@ -287,7 +291,7 @@ impl BenchEngine {
             }
             children.push(v_child);
 
-            if opts.cluster {
+            if opts.cluster || opts.both {
                 let starshipd_bin = bin_dir.join("starshipd");
                 if !starshipd_bin.exists() {
                     bail!(
@@ -295,10 +299,10 @@ impl BenchEngine {
                         starshipd_bin.display()
                     );
                 }
+                let profile_arg = if opts.both { "both" } else { "cluster" };
                 let mut d_cmd = Command::new(&starshipd_bin);
                 d_cmd
-                    .arg("cluster")
-                    .env("XDG_RUNTIME_DIR", temp.path())
+                    .arg(profile_arg)
                     .env("STARSHIP_RUNTIME_DIR", temp.path())
                     .env("STARSHIP_VEHICLE_LOCAL_SOCKET", &sock)
                     .env_remove("STARSHIP_VEHICLE_POLICY")

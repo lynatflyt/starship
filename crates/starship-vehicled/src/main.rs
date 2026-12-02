@@ -29,13 +29,16 @@ async fn main() -> Result<()> {
     let local_path = env::var_os("STARSHIP_VEHICLE_LOCAL_SOCKET")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(runtime).join(LOCAL_SOCKET));
-    let board_path = env::var_os("STARSHIP_VEHICLE_BOARD_SOCKET").map(PathBuf::from);
+    let board_endpoint = env::var_os("STARSHIP_VEHICLE_BOARD_SOCKET")
+        .as_deref()
+        .map(ipc::Endpoint::parse)
+        .transpose()?;
     ensure!(
-        board_path.is_some() == policy.board.is_some(),
+        board_endpoint.is_some() == policy.board.is_some(),
         "vehicle board socket and board policy must be configured together"
     );
     ensure!(
-        board_path.as_ref() != Some(&local_path),
+        board_endpoint.as_ref() != Some(&ipc::Endpoint::Unix(local_path.clone())),
         "vehicle sockets must use different paths"
     );
 
@@ -54,9 +57,9 @@ async fn main() -> Result<()> {
         if cluster {
             let endpoint = env::var_os("STARSHIP_PROTOSTAR_DEVICE").map(PathBuf::from);
             let serve_board = async {
-                match board_path.as_deref() {
-                    Some(path) => {
-                        let board = ipc::Listener::bind(path, 0o660)?;
+                match board_endpoint.as_ref() {
+                    Some(ep) => {
+                        let board = ipc::Listener::bind_endpoint(ep, 0o660).await?;
                         board
                             .serve(
                                 updates.clone(),
@@ -79,8 +82,8 @@ async fn main() -> Result<()> {
             )?;
             Ok(())
         } else {
-            match (board_path.as_deref(), policy.board.as_ref()) {
-                (Some(path), Some(board)) => ipc::receive_feed(path, board, &state).await,
+            match (board_endpoint.as_ref(), policy.board.as_ref()) {
+                (Some(ep), Some(board)) => ipc::receive_feed(ep, board, &state).await,
                 _ => std::future::pending().await,
             }
         }
@@ -88,7 +91,7 @@ async fn main() -> Result<()> {
     let audience = if cluster {
         ipc::Audience::Local(queue.clone())
     } else {
-        ipc::Audience::Relay(board_path.clone())
+        ipc::Audience::Relay(board_endpoint.clone())
     };
     tokio::select! {
         result = run_role => result,

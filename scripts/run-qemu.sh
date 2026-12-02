@@ -5,6 +5,8 @@ cd "$(dirname "$0")/.."
 
 TARGET="${1:-cluster}"
 QEMU_ROOT="${STARSHIP_QEMU_ROOT:-.protostar/qemu}"
+CLUSTER_BOARD_PORT="${STARSHIP_QEMU_CLUSTER_BOARD_PORT:-19400}"
+INFOTAINMENT_BOARD_PORT="${STARSHIP_QEMU_INFOTAINMENT_BOARD_PORT:-19401}"
 
 if [ "${TARGET}" = "both" ]; then
     CLUSTER_IMG="${STARSHIP_QEMU_CLUSTER_IMAGE:-${QEMU_ROOT}/cluster/starship-cluster-dev.qcow2}"
@@ -24,16 +26,15 @@ if [ "${TARGET}" = "both" ]; then
 
     cluster_pid=""
     infotainment_pid=""
-    board_link_pid=""
     cleanup() {
         local status=$?
         trap - EXIT
-        for pid in "${board_link_pid}" "${cluster_pid}" "${infotainment_pid}"; do
+        for pid in "${cluster_pid}" "${infotainment_pid}"; do
             if [ -n "${pid}" ] && kill -0 "${pid}" 2>/dev/null; then
                 kill -TERM "${pid}" 2>/dev/null || true
             fi
         done
-        for pid in "${board_link_pid}" "${cluster_pid}" "${infotainment_pid}"; do
+        for pid in "${cluster_pid}" "${infotainment_pid}"; do
             if [ -n "${pid}" ]; then
                 wait "${pid}" 2>/dev/null || true
             fi
@@ -49,13 +50,11 @@ if [ "${TARGET}" = "both" ]; then
     STARSHIP_QEMU_IMAGE="${INFOTAINMENT_IMG}" "$0" infotainment &
     infotainment_pid=$!
 
-    ./scripts/link-qemu-boards.sh &
-    board_link_pid=$!
-
     wait -n "${cluster_pid}" "${infotainment_pid}"
     exit $?
 fi
 
+BOARD_NET_ARGS=()
 case "${TARGET}" in
     cluster)
         PROFILE="cluster"
@@ -66,6 +65,11 @@ case "${TARGET}" in
         PROTOSTAR_SOCK="${STARSHIP_QEMU_PROTOSTAR_SOCK:-${QEMU_ROOT}/protostar.sock}"
         MON_SOCK="${STARSHIP_QEMU_MON_SOCK:-${PROFILE_DIR}/qemu-mon.sock}"
         VM_NAME="Starship Cluster"
+        BOARD_NET_ARGS=(
+            -device virtio-net-pci,netdev=net0,mac=52:54:00:42:00:11
+            -netdev "dgram,id=board0,local.type=inet,local.host=127.0.0.1,local.port=${CLUSTER_BOARD_PORT},remote.type=inet,remote.host=127.0.0.1,remote.port=${INFOTAINMENT_BOARD_PORT}"
+            -device virtio-net-pci,netdev=board0,mac=52:54:00:42:00:01
+        )
         ;;
     infotainment)
         PROFILE="infotainment"
@@ -76,6 +80,11 @@ case "${TARGET}" in
         PROTOSTAR_SOCK=""
         MON_SOCK="${STARSHIP_QEMU_MON_SOCK:-${PROFILE_DIR}/qemu-mon.sock}"
         VM_NAME="Starship Infotainment"
+        BOARD_NET_ARGS=(
+            -device virtio-net-pci,netdev=net0,mac=52:54:00:42:00:12
+            -netdev "dgram,id=board0,local.type=inet,local.host=127.0.0.1,local.port=${INFOTAINMENT_BOARD_PORT},remote.type=inet,remote.host=127.0.0.1,remote.port=${CLUSTER_BOARD_PORT}"
+            -device virtio-net-pci,netdev=board0,mac=52:54:00:42:00:02
+        )
         ;;
     *)
         PROFILE="custom"
@@ -85,6 +94,9 @@ case "${TARGET}" in
         PROTOSTAR_SOCK="${STARSHIP_QEMU_PROTOSTAR_SOCK:-${QEMU_ROOT}/protostar.sock}"
         MON_SOCK="${STARSHIP_QEMU_MON_SOCK:-${PROFILE_DIR}/qemu-mon.sock}"
         VM_NAME="Starship QEMU"
+        BOARD_NET_ARGS=(
+            -device virtio-net-pci,netdev=net0
+        )
         ;;
 esac
 
@@ -175,5 +187,5 @@ exec qemu-system-x86_64 \
     "${INPUT_ARGS[@]}" \
     "${USB_PROTOSTAR_ARGS[@]}" \
     -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:${SSH_PORT}-:22" \
-    -device virtio-net-pci,netdev=net0 \
+    "${BOARD_NET_ARGS[@]}" \
     -monitor "unix:${MON_SOCK},server=on,wait=off"

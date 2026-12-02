@@ -1,5 +1,12 @@
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::{
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    thread,
+    time::Duration,
+};
 
 pub mod cluster_widget;
 pub mod vehicle_data;
@@ -13,9 +20,20 @@ pub struct ExampleCatalogEntry {
     pub tone: String,
 }
 
+#[derive(Clone, Serialize)]
+pub struct BoardLinkSnapshot {
+    pub widget_host_ready: bool,
+    pub widget_board_present: bool,
+    pub cluster_connected: bool,
+    pub adapter_connected: bool,
+    pub label: String,
+    pub tone: String,
+}
+
 #[derive(Serialize)]
 pub struct ApiExamplesSnapshot {
     pub catalog: Vec<ExampleCatalogEntry>,
+    pub link: BoardLinkSnapshot,
     pub widget: cluster_widget::ClusterWidgetSnapshot,
     pub vehicle: vehicle_data::VehicleDataSnapshot,
 }
@@ -30,6 +48,14 @@ pub enum ExampleCommand {
 pub struct ExamplesEngine {
     pub widget: Arc<cluster_widget::ClusterWidgetModule>,
     pub vehicle: Arc<vehicle_data::VehicleDataModule>,
+    monitor_started: AtomicBool,
+    monitor_stop: Arc<AtomicBool>,
+}
+
+impl Drop for ExamplesEngine {
+    fn drop(&mut self) {
+        self.monitor_stop.store(true, Ordering::Relaxed);
+    }
 }
 
 impl ExamplesEngine {
@@ -37,7 +63,33 @@ impl ExamplesEngine {
         Self {
             widget: cluster_widget::ClusterWidgetModule::new(),
             vehicle: vehicle_data::VehicleDataModule::new(),
+            monitor_started: AtomicBool::new(false),
+            monitor_stop: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    pub fn start_monitors(self: &Arc<Self>) {
+        if self.monitor_started.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let weak = Arc::downgrade(self);
+        let stop = Arc::clone(&self.monitor_stop);
+        thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                let Some(engine) = weak.upgrade() else {
+                    break;
+                };
+                engine.widget.refresh_link_status();
+                engine.vehicle.refresh_passive();
+                drop(engine);
+                for _ in 0..12 {
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(100));
+                }
+            }
+        });
     }
 
     pub fn snapshot_json(&self) -> String {
@@ -61,8 +113,29 @@ impl ExamplesEngine {
             },
         ];
 
+        let (link_label, link_tone) = if widget.host_socket_ready && vehicle.cluster_connected {
+            ("Cluster Linked", "ok")
+        } else if vehicle.cluster_connected {
+            ("Vehicle Linked", "info")
+        } else if widget.board_socket_present {
+            ("Widget Linked", "pending")
+        } else if widget.host_socket_ready {
+            ("Waiting for Cluster", "warn")
+        } else {
+            ("Local / Unlinked", "muted")
+        };
+        let link = BoardLinkSnapshot {
+            widget_host_ready: widget.host_socket_ready,
+            widget_board_present: widget.board_socket_present,
+            cluster_connected: vehicle.cluster_connected,
+            adapter_connected: vehicle.adapter_connected,
+            label: link_label.to_owned(),
+            tone: link_tone.to_owned(),
+        };
+
         serde_json::to_string(&ApiExamplesSnapshot {
             catalog,
+            link,
             widget,
             vehicle,
         })
@@ -351,6 +424,164 @@ mod tests {
         engine
             .dispatch_json(r#"{"module":"cluster_widget","action":"close"}"#)
             .unwrap();
+
+        srv.join().unwrap();
+        env::remove_var("STARSHIP_WIDGET_HOST_SOCKET");
+        env::remove_var("STARSHIP_EXAMPLE_WIDGET_BIN");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn passive_refresh_preserves_command_result_and_subscription_eof_reports_feed_closed() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let dir = env::temp_dir().join(format!("api-examples-sub-eof-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let sock_path = dir.join("vehicle.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let srv = std::thread::spawn(move || {
+            // 1. SendCommand
+            {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut hdr = [0u8; 4];
+                stream.read_exact(&mut hdr).unwrap();
+                let len = checked_length(u32::from_be_bytes(hdr)).unwrap();
+                let mut body = vec![0u8; len];
+                stream.read_exact(&mut body).unwrap();
+                let req: VehRequest = decode_veh(&body).unwrap();
+                let id = match req {
+                    VehRequest::Command { id, .. } => id,
+                    other => panic!("unexpected req: {other:?}"),
+                };
+                let resp = VehResponse::CommandResult {
+                    id,
+                    status: CommandStatus::Denied,
+                };
+                stream.write_all(&encode_veh(&resp).unwrap()).unwrap();
+            }
+            // 2. Passive refresh GetState
+            {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut hdr = [0u8; 4];
+                stream.read_exact(&mut hdr).unwrap();
+                let len = checked_length(u32::from_be_bytes(hdr)).unwrap();
+                let mut body = vec![0u8; len];
+                stream.read_exact(&mut body).unwrap();
+                let _req: VehRequest = decode_veh(&body).unwrap();
+                let resp = VehResponse::State {
+                    state: VehState {
+                        cluster_connected: true,
+                        adapter_connected: false,
+                        source_ready: false,
+                        adapter: None,
+                        signals: BTreeMap::new(),
+                    },
+                };
+                stream.write_all(&encode_veh(&resp).unwrap()).unwrap();
+            }
+            // 3. Subscribe -> emits one State, then drops connection cleanly (EOF)
+            {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut hdr = [0u8; 4];
+                stream.read_exact(&mut hdr).unwrap();
+                let len = checked_length(u32::from_be_bytes(hdr)).unwrap();
+                let mut body = vec![0u8; len];
+                stream.read_exact(&mut body).unwrap();
+                let req: VehRequest = decode_veh(&body).unwrap();
+                assert!(matches!(req, VehRequest::Subscribe));
+                let resp = VehResponse::State {
+                    state: VehState {
+                        cluster_connected: true,
+                        adapter_connected: false,
+                        source_ready: false,
+                        adapter: None,
+                        signals: BTreeMap::new(),
+                    },
+                };
+                stream.write_all(&encode_veh(&resp).unwrap()).unwrap();
+            }
+        });
+
+        env::set_var("STARSHIP_VEHICLE_LOCAL_SOCKET", &sock_path);
+        let engine = ExamplesEngine::new();
+        engine
+            .dispatch_json(
+                r#"{"module":"vehicle_data","action":"send_command","tenths_celsius":220}"#,
+            )
+            .unwrap();
+        let after_cmd = engine.vehicle.snapshot();
+        assert!(after_cmd.raw_json.contains("command_result"));
+
+        engine.vehicle.refresh_passive();
+        let after_passive = engine.vehicle.snapshot();
+        assert!(after_passive.cluster_connected);
+        assert!(after_passive.raw_json.contains("command_result"));
+
+        let snap_val: serde_json::Value = serde_json::from_str(&engine.snapshot_json()).unwrap();
+        assert_eq!(snap_val["link"]["cluster_connected"], json!(true));
+
+        engine
+            .dispatch_json(r#"{"module":"vehicle_data","action":"toggle_subscribe"}"#)
+            .unwrap();
+        for _ in 0..50 {
+            if !engine.vehicle.snapshot().subscribing {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let after_sub_eof = engine.vehicle.snapshot();
+        assert!(!after_sub_eof.subscribing);
+        assert_eq!(after_sub_eof.status_label, "Feed Closed");
+
+        env::remove_var("STARSHIP_VEHICLE_LOCAL_SOCKET");
+        srv.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cluster_widget_reports_cluster_offline_when_denied_unavailable() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let dir = env::temp_dir().join(format!("api-examples-wgt-unavail-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let fake_elf = dir.join("fake-widget");
+        fs::write(&fake_elf, b"\x7fELFmock").unwrap();
+
+        let host_sock = dir.join("widget-host.sock");
+        let listener = UnixListener::bind(&host_sock).unwrap();
+        let srv = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut hdr = [0u8; 4];
+            stream.read_exact(&mut hdr).unwrap();
+            let len = checked_control_length(u32::from_be_bytes(hdr)).unwrap();
+            let mut body = vec![0u8; len];
+            stream.read_exact(&mut body).unwrap();
+            let denied = encode_control(&HostEvent::Denied {
+                reason: starship_protocol::widget_ipc::DenyReason::ClusterUnavailable,
+            })
+            .unwrap();
+            stream.write_all(&denied).unwrap();
+        });
+
+        env::set_var("STARSHIP_WIDGET_HOST_SOCKET", &host_sock);
+        env::set_var("STARSHIP_EXAMPLE_WIDGET_BIN", &fake_elf);
+        let engine = ExamplesEngine::new();
+        engine
+            .dispatch_json(r#"{"module":"cluster_widget","action":"spawn"}"#)
+            .unwrap();
+
+        for _ in 0..50 {
+            let snap = engine.widget.snapshot();
+            if !snap.active && snap.phase != "Idle" {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let snap = engine.widget.snapshot();
+        assert_eq!(snap.phase, "Cluster Offline");
+        assert_eq!(snap.phase_tone, "denied");
 
         srv.join().unwrap();
         env::remove_var("STARSHIP_WIDGET_HOST_SOCKET");

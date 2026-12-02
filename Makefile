@@ -1,4 +1,4 @@
-.PHONY: all cluster infotainment both setup-dev-cluster setup-dev-infotainment local-cluster local-infotainment local-both local-protostar protostar headless containers build check clean qemu qemu-sim qemu-push
+.PHONY: all cluster infotainment both setup-dev-cluster setup-dev-infotainment local-cluster local-infotainment local-both local-protostar local-both-protostar protostar headless containers build check clean qemu qemu-sim qemu-push
 
 all: cluster
 
@@ -28,6 +28,9 @@ local-both:
 
 local-protostar:
 	./scripts/start-starship.sh cluster --protostar
+
+local-both-protostar:
+	./scripts/start-starship.sh both --protostar
 
 protostar: qemu-sim
 

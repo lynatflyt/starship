@@ -2,10 +2,13 @@
 #include "shell_bridge.h"
 
 #include <QByteArray>
+#include <QFont>
+#include <QFontDatabase>
 #include <QGuiApplication>
 #include <QMetaObject>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
+#include <QStringList>
 #include <QUrl>
 
 #include <mutex>
@@ -16,6 +19,7 @@ struct ClusterModelHandle {
     ClusterModel *model = nullptr;
     ClusterSnapshotData pending;
     bool hasPending = false;
+    bool pendingWidgetActive = false;
 };
 
 ClusterModel::ClusterModel(QObject *parent) : QObject(parent) {}
@@ -25,151 +29,13 @@ void ClusterModel::apply(ClusterSnapshotData next) {
     emit changed();
 }
 
-static const char kClusterQml[] = R"QML(
-import QtQuick
-
-Window {
-    visible: true
-    width: 800
-    height: 420
-    title: "Cluster"
-    flags: Qt.Window | Qt.FramelessWindowHint
-    // Center 60% remains transparent so ephemeral ClusterWidget surfaces render underneath trusted UI.
-    color: "transparent"
-
-    // Left trusted cluster rail (20% width)
-    Rectangle {
-        id: leftRail
-        anchors.top: parent.top
-        anchors.bottom: parent.bottom
-        anchors.left: parent.left
-        width: Math.round(parent.width * 0.20)
-        color: "#111922"
-
-        Rectangle {
-            anchors.top: parent.top
-            anchors.bottom: parent.bottom
-            anchors.right: parent.right
-            width: 1
-            color: "#223244"
-        }
-
-        Column {
-            anchors.centerIn: parent
-            width: Math.max(0, parent.width - 24)
-            spacing: 14
-
-            Text {
-                width: parent.width
-                text: clusterModel.feedStatus
-                color: "#a8b7c6"
-                font.pixelSize: 13
-                horizontalAlignment: Text.AlignHCenter
-                wrapMode: Text.WordWrap
-            }
-            Text {
-                width: parent.width
-                text: clusterModel.speed
-                color: "#e7edf4"
-                font.pixelSize: 34
-                font.bold: true
-                horizontalAlignment: Text.AlignHCenter
-                elide: Text.ElideRight
-            }
-            Text {
-                width: parent.width
-                text: clusterModel.rpm
-                color: "#a8b7c6"
-                font.pixelSize: 18
-                horizontalAlignment: Text.AlignHCenter
-                wrapMode: Text.WordWrap
-            }
-        }
+void ClusterModel::setWidgetActive(bool active) {
+    if (m_widgetActive == active) {
+        return;
     }
-
-    // Center trusted frame hairline around the 60% ClusterWidget viewport
-    Rectangle {
-        anchors.top: parent.top
-        anchors.bottom: parent.bottom
-        anchors.left: leftRail.right
-        anchors.right: rightRail.left
-        color: "transparent"
-        border.color: "#1d2a38"
-        border.width: 1
-    }
-
-    // Right trusted cluster rail (20% width)
-    Rectangle {
-        id: rightRail
-        anchors.top: parent.top
-        anchors.bottom: parent.bottom
-        anchors.right: parent.right
-        width: Math.round(parent.width * 0.20)
-        color: "#111922"
-
-        Rectangle {
-            anchors.top: parent.top
-            anchors.bottom: parent.bottom
-            anchors.left: parent.left
-            width: 1
-            color: "#223244"
-        }
-
-        Column {
-            anchors.centerIn: parent
-            width: Math.max(0, parent.width - 24)
-            spacing: 12
-
-            Text {
-                width: parent.width
-                text: clusterModel.door
-                color: clusterModel.doorOpen ? "#ffb86e" : "#e7edf4"
-                font.pixelSize: 16
-                font.bold: true
-                horizontalAlignment: Text.AlignHCenter
-                wrapMode: Text.WordWrap
-            }
-            Text {
-                width: parent.width
-                text: clusterModel.driverLock
-                color: "#e7edf4"
-                font.pixelSize: 15
-                horizontalAlignment: Text.AlignHCenter
-                wrapMode: Text.WordWrap
-            }
-            Rectangle {
-                width: parent.width
-                height: 1
-                color: "#223244"
-            }
-            Text {
-                width: parent.width
-                text: clusterModel.adapter
-                color: "#e7edf4"
-                font.pixelSize: 16
-                horizontalAlignment: Text.AlignHCenter
-                wrapMode: Text.WordWrap
-            }
-            Text {
-                width: parent.width
-                text: clusterModel.details
-                color: "#a8b7c6"
-                font.pixelSize: 12
-                horizontalAlignment: Text.AlignHCenter
-                wrapMode: Text.WordWrap
-            }
-            Text {
-                width: parent.width
-                text: clusterModel.capabilities
-                color: "#7f93a8"
-                font.pixelSize: 11
-                horizontalAlignment: Text.AlignHCenter
-                wrapMode: Text.WordWrap
-            }
-        }
-    }
+    m_widgetActive = active;
+    emit widgetActiveChanged();
 }
-)QML";
 
 extern "C" ClusterModelHandle *cluster_model_create(void) {
     return new ClusterModelHandle();
@@ -182,6 +48,9 @@ extern "C" bool cluster_model_update(
     const char *details,
     const char *capabilities,
     const char *speed,
+    double speed_kmh,
+    bool speed_valid,
+    bool speed_stale,
     const char *door,
     bool door_open,
     const char *rpm,
@@ -197,6 +66,9 @@ extern "C" bool cluster_model_update(
     next.details = QString::fromUtf8(details ? details : "");
     next.capabilities = QString::fromUtf8(capabilities ? capabilities : "");
     next.speed = QString::fromUtf8(speed ? speed : "");
+    next.speedKmh = speed_kmh;
+    next.speedValid = speed_valid;
+    next.speedStale = speed_stale;
     next.door = QString::fromUtf8(door ? door : "");
     next.doorOpen = door_open;
     next.rpm = QString::fromUtf8(rpm ? rpm : "");
@@ -222,8 +94,61 @@ extern "C" bool cluster_model_update(
     );
 }
 
-extern "C" int cluster_run_qt(int argc, char **argv, ClusterModelHandle *handle) {
+extern "C" bool cluster_model_set_widget_active(ClusterModelHandle *handle, bool active) {
+    if (!handle) {
+        return false;
+    }
+
+    std::lock_guard<std::mutex> lock(handle->mu);
+    if (!handle->alive) {
+        return false;
+    }
+    if (!handle->model) {
+        handle->pendingWidgetActive = active;
+        return true;
+    }
+
+    ClusterModel *model = handle->model;
+    return QMetaObject::invokeMethod(
+        model,
+        [model, active]() {
+            model->setWidgetActive(active);
+        },
+        Qt::QueuedConnection
+    );
+}
+
+extern "C" int cluster_run_qt(
+    int argc,
+    char **argv,
+    ClusterModelHandle *handle,
+    const unsigned char *qml_data,
+    size_t qml_len,
+    const unsigned char *font_data,
+    size_t font_len
+) {
+    if (!handle || !qml_data || qml_len == 0) {
+        return 1;
+    }
+
     QGuiApplication app(argc, argv);
+
+    QString alloFamily = QStringLiteral("Allo Variable");
+    if (font_data && font_len > 0) {
+        QByteArray bytes = QByteArray::fromRawData(
+            reinterpret_cast<const char *>(font_data),
+            static_cast<qsizetype>(font_len)
+        );
+        int fontId = QFontDatabase::addApplicationFontFromData(bytes);
+        if (fontId >= 0) {
+            const QStringList families = QFontDatabase::applicationFontFamilies(fontId);
+            if (!families.isEmpty()) {
+                alloFamily = families.first();
+            }
+        }
+    }
+    app.setFont(QFont(alloFamily));
+
     ClusterModel model;
 
     {
@@ -232,15 +157,18 @@ extern "C" int cluster_run_qt(int argc, char **argv, ClusterModelHandle *handle)
             model.apply(std::move(handle->pending));
             handle->hasPending = false;
         }
+        model.setWidgetActive(handle->pendingWidgetActive);
         handle->model = &model;
     }
 
     QQmlApplicationEngine engine;
     engine.rootContext()->setContextProperty(QStringLiteral("clusterModel"), &model);
-    engine.loadData(
-        QByteArray(kClusterQml, static_cast<qsizetype>(sizeof(kClusterQml) - 1)),
-        QUrl(QStringLiteral("qrc:/starship/cluster.qml"))
+    engine.rootContext()->setContextProperty(QStringLiteral("alloFontFamily"), alloFamily);
+    QByteArray qmlBytes = QByteArray::fromRawData(
+        reinterpret_cast<const char *>(qml_data),
+        static_cast<qsizetype>(qml_len)
     );
+    engine.loadData(qmlBytes, QUrl(QStringLiteral("qrc:/starship/cluster.qml")));
 
     int rc = 1;
     if (!engine.rootObjects().isEmpty()) {

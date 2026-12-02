@@ -21,6 +21,7 @@ const START_TIMEOUT: Duration = Duration::from_secs(15);
 const STABLE_TIME: Duration = Duration::from_secs(30);
 const MAX_ATTEMPTS: u32 = 3;
 const DEFAULT_ISOLATED_VEHICLE_SOCKET: &str = "/run/starship-vehicle/vehicle.sock";
+const CLUSTER_WIDGET_STATE_SOCKET: &str = "cluster-widget-state.sock";
 const SYSTEMD_POLL_INTERVAL: Duration = Duration::from_secs(5);
 const USAGE: &str = "usage: starshipd cluster|infotainment|both [--headless|--drm]
        starshipd --headless (render both profiles offscreen)";
@@ -145,6 +146,7 @@ impl Applet {
         bin_dir: &Path,
         vehicle_socket: &Path,
         widget_host_socket: Option<&Path>,
+        widget_state_socket: Option<&Path>,
         display_mode: DisplayMode,
     ) -> Result<()> {
         let now = Instant::now();
@@ -193,14 +195,24 @@ impl Applet {
                 .env_remove("DISPLAY")
                 .env_remove("STARSHIP_PROTOSTAR_DEVICE")
                 .env_remove("STARSHIP_VEHICLE_BOARD_SOCKET")
+                .env_remove("STARSHIP_WIDGET_BOARD_SOCKET")
                 .env_remove("STARSHIP_VEHICLE_POLICY")
                 .env_remove("STARSHIP_VEHICLE_BENCH")
                 .env_remove("DBUS_SESSION_BUS_ADDRESS")
                 .env_remove("DBUS_SYSTEM_BUS_ADDRESS");
-            if let Some(host_sock) = widget_host_socket.filter(|_| self.role == AppletRole::MainContent) {
+            if let Some(host_sock) =
+                widget_host_socket.filter(|_| self.role == AppletRole::MainContent)
+            {
                 command.env("STARSHIP_WIDGET_HOST_SOCKET", host_sock);
             } else {
                 command.env_remove("STARSHIP_WIDGET_HOST_SOCKET");
+            }
+            if let Some(state_sock) =
+                widget_state_socket.filter(|_| self.binary == "starship-shell")
+            {
+                command.env("STARSHIP_CLUSTER_WIDGET_STATE_SOCKET", state_sock);
+            } else {
+                command.env_remove("STARSHIP_CLUSTER_WIDGET_STATE_SOCKET");
             }
             if display_mode == DisplayMode::Headless {
                 command
@@ -214,7 +226,8 @@ impl Applet {
                 command
                     .env("XDG_RUNTIME_DIR", app_runtime)
                     .env("WAYLAND_DISPLAY", display)
-                    .env_remove("STARSHIP_VEHICLE_LOCAL_SOCKET");
+                    .env_remove("STARSHIP_VEHICLE_LOCAL_SOCKET")
+                    .env_remove("STARSHIP_API_EXAMPLES_QML");
                 if matches!(uid, identity::CLUSTER_UI | identity::INFOTAINMENT_UI) {
                     command.env("STARSHIP_VEHICLE_LOCAL_SOCKET", vehicle_socket);
                 }
@@ -506,12 +519,18 @@ async fn run(
     let mut last_systemd_poll = Instant::now() - SYSTEMD_POLL_INTERVAL;
 
     let widget_board_socket = env::var_os("STARSHIP_WIDGET_BOARD_SOCKET")
-        .map(PathBuf::from)
+        .as_deref()
+        .map(widget::BoardEndpoint::parse)
+        .transpose()?
         .or_else(|| {
             if options.both {
-                runtime.parent().map(|parent| parent.join(WIDGET_BOARD_SOCKET))
+                runtime
+                    .parent()
+                    .map(|parent| widget::BoardEndpoint::Unix(parent.join(WIDGET_BOARD_SOCKET)))
             } else if profile == "cluster" {
-                Some(runtime.join(WIDGET_BOARD_SOCKET))
+                Some(widget::BoardEndpoint::Unix(
+                    runtime.join(WIDGET_BOARD_SOCKET),
+                ))
             } else {
                 None
             }
@@ -519,15 +538,29 @@ async fn run(
     let widget_host_socket = env::var_os("STARSHIP_WIDGET_HOST_SOCKET")
         .map(PathBuf::from)
         .unwrap_or_else(|| runtime.join(WIDGET_HOST_SOCKET));
+    let cluster_widget_state_socket = (profile == "cluster")
+        .then(|| runtime.join(CLUSTER_WIDGET_STATE_SOCKET));
+    let cluster_widget_state_listener = cluster_widget_state_socket
+        .as_deref()
+        .map(|sock| widget::bind_cluster_widget_state_socket(sock, options.isolate))
+        .transpose()?;
 
     let widget_task = match profile {
         "cluster" => {
             let dr = display_runtime.clone();
-            let bs = widget_board_socket.expect("cluster widget board socket");
+            let bs = widget_board_socket.expect("cluster widget board endpoint");
             let isolate = options.isolate;
             let headless = options.display_mode == DisplayMode::Headless;
             tokio::spawn(async move {
-                if let Err(err) = widget::run_cluster_widget_supervisor(dr, bs, isolate, headless).await {
+                if let Err(err) = widget::run_cluster_widget_supervisor(
+                    dr,
+                    bs,
+                    cluster_widget_state_listener,
+                    isolate,
+                    headless,
+                )
+                .await
+                {
                     eprintln!("Cluster widget supervisor failed: {err:#}");
                 }
             })
@@ -604,12 +637,14 @@ async fn run(
             }
         }
         let host_sock_ref = (profile == "infotainment").then_some(widget_host_socket.as_path());
+        let state_sock_ref = cluster_widget_state_socket.as_deref();
         for app in &mut applets {
             app.poll(
                 &display_runtime,
                 options.bin_dir,
                 &vehicle_socket,
                 host_sock_ref,
+                state_sock_ref,
                 options.display_mode,
             )?;
         }

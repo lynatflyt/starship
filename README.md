@@ -25,6 +25,13 @@ One Qt 6 Quick client supplies the placeholders so both profiles can verify plac
 
 These images exercise the userspace startup architecture. The `deploy/` directory provides systemd units, udev rules, and QEMU devtooling toward embedded Linux hardware bring-up.
 
+### Cluster layout & speedometer design
+
+The cluster visualizer (`starship-shell`, driven by `crates/starship-shell/qml/cluster.qml` and embedded **Allo Variable**) uses a light (`#ffffff`) 50/50 split layout inside the main display zone:
+
+- **Left 50% (Driver information)**: Houses the animated circular dial speedometer above the non-speed telemetry grid (engine RPM, driver door, driver lock, and source/feed status). Speed ticks and labels (`5` km/h steps starting from `0` at the bottom) rotate clockwise around the left-edge pivot and scroll cleanly across the clip bounds without a digital km/h readout; an acceleration/braking needle tilts upward during acceleration, downward during braking, and centers while stopped or cruising, dynamically shifting font weight (`wght`) along the arc toward the needle.
+- **Right 50% (`ClusterWidget` applet slot)**: Allocated by `starship-compositor` (`AppletRole::ClusterWidget`) underneath the shell; stays opaque white when idle and fades transparent (`STARSHIP_CLUSTER_WIDGET_STATE_SOCKET`) when a widget session presents frames.
+
 ## QEMU VMs & live binary push
 
 For testing closer to production (real `/dev/ttyUSB0`, `virtio-gpu-gl` Venus/Zink GPU acceleration with DRM Weston display, `virtio-multitouch-pci`, OpenRC/systemd service lifecycle, and isolated UIDs) without rebuilding the image on every edit:
@@ -62,7 +69,7 @@ For testing closer to production (real `/dev/ttyUSB0`, `virtio-gpu-gl` Venus/Zin
 
    API Examples is the default infotainment app. Its push installs both the radio app and the dash widget. Binary pushes go to the running guest’s development overlay. To include the binaries and board-link settings in fresh boot images, run `make setup-dev-cluster` and `make setup-dev-infotainment`.
 
-   With current dev images, `make both` links the guests’ widget and vehicle sockets over SSH. When starting the guests separately, run `./scripts/link-qemu-boards.sh` while both are up and leave it running. The cluster’s SSH server allows local forwarding for the dev root key, and the infotainment server allows remote Unix-socket forwarding. The development vehicle policy lets the radio read the filtered cluster feed. Live readings require the ProtoStar adapter or simulator.
+   Each VM has a dedicated virtual point-to-point car Ethernet interface (`board0`, QEMU `-netdev dgram` on `127.0.0.1:19400` ↔ `127.0.0.1:19401`, configured by `starship-board-net` to `10.42.0.1/24` on `cluster` and `10.42.0.2/24` on `infotainment`). `starshipd` (`tcp://10.42.0.1:9401`) and `starship-vehicled` (`tcp://10.42.0.1:9402`) communicate directly over this link with no host relay scripts or SSH tunnels, so `make cluster`, `make infotainment`, and `make both` can start in any order and automatically reconnect across disconnects or VM reboots. The development vehicle policy lets the radio read the filtered cluster feed. Live readings require the ProtoStar adapter or simulator.
 
 ## Attach the host-side ProtoStar simulator
 
@@ -70,13 +77,14 @@ See [ProtoStar.MD](ProtoStar.MD) for the 1.0 serial protocol, `#![no_std]` MCU c
 
 ### Run the Qt 6 bench visualizer (`protostar-bench`)
 
-On a Linux desktop with Qt 6 development libraries (`Qt6Widgets`, `Qt6Quick`, `moc`), connect `protostar-bench` to the running `cluster` VM (`make protostar` / `make qemu-sim`), or start the local desktop cluster window and the native Rust/Qt 6 ProtoStar Bench window together:
+On a Linux desktop with Qt 6 development libraries (`Qt6Widgets`, `Qt6Quick`, `moc`), connect `protostar-bench` to the running `cluster` VM (`make protostar` / `make qemu-sim`), or start the local desktop windows alongside the native Rust/Qt 6 ProtoStar Bench window:
 
 ```sh
-make local-protostar
+make local-protostar       # Cluster window + ProtoStar Bench
+make local-both-protostar  # Cluster + Infotainment windows + ProtoStar Bench
 ```
 
-The bench (`crates/protostar-bench`) connects the host-side adapter built on `protostar-types` to the cluster's `starship-vehicled` through a raw PTY (or a Unix chardev socket via `--connect-socket`). The Qt 6 cluster window and the Qt 6 bench subscribe to the same vehicle IPC socket. Changes to speed, engine RPM, driver door position, and driver lock status appear in both.
+The bench (`crates/protostar-bench`) connects the host-side adapter built on `protostar-types` to the cluster's `starship-vehicled` through a raw PTY (or a Unix chardev socket via `--connect-socket`). The Qt 6 cluster window and the Qt 6 bench subscribe to the same vehicle IPC socket, and with `--both` (`make local-both-protostar`, shown as **Both + Bench** in the bench header) the managed `starshipd both` session also launches infotainment so live telemetry, board feed updates, and cluster widgets can be exercised together. Changes to speed, engine RPM, driver door position, and driver lock status appear in both.
 
 To run the Qt 6 bench by itself, start it with its standalone receiver:
 
@@ -87,7 +95,7 @@ cargo run --locked -p protostar-bench
 
 Set speed and RPM with their controls, and select the simulated driver door and lock positions. Each change emits a binary observation immediately when the source is ready. Speed and RPM refresh every 200 ms. Door position and lock status send on change and when the source becomes ready. Uncheck periodic speed to watch it go stale while RPM stays current. The source readiness and serial link switches exercise continuity loss and link timeout, and fault injection exercises frame rejection and recovery. Select a row in the wire monitor to inspect its captured COBS bytes. `HELLO` is sent by `starship-vehicled`. ProtoStar 1.0 reserves manifest command metadata for future vehicle commands.
 
-Use **Detach PTY** and **Attach PTY** to test a real terminal reopen in managed mode. To start the cluster receiver with the adapter absent, add `--start-detached` when launching `protostar-bench`. Use `--cluster` with `protostar-bench` to open the cluster window with prebuilt binaries. The bench uses `.protostar/visualizer` by default (and still launches when invoked via `python3 scripts/protostar-sim.py serve --visualizer ...`). When pointing an existing cluster at this bench, pass `--vehicle-socket PATH` with an IPC socket that grants this Unix account read access and point the cluster at `.protostar/visualizer/device/adapter.tty`. For a container with a fixed device bind mount, use **Serial link up** to test recovery on the same PTY.
+Use **Detach PTY** and **Attach PTY** to test a real terminal reopen in managed mode. To start the cluster receiver with the adapter absent, add `--start-detached` when launching `protostar-bench`. Use `--cluster` with `protostar-bench` to open the cluster window with prebuilt binaries, or `--both` to open both the cluster and infotainment windows together. The bench uses `.protostar/visualizer` by default (and still launches when invoked via `python3 scripts/protostar-sim.py serve --visualizer ...`). When pointing an existing cluster at this bench, pass `--vehicle-socket PATH` with an IPC socket that grants this Unix account read access and point the cluster at `.protostar/visualizer/device/adapter.tty`. For a container with a fixed device bind mount, use **Serial link up** to test recovery on the same PTY.
 
 ### Run with the CLI
 
@@ -134,9 +142,10 @@ With Rust, Wayland, xkbcommon, and Qt 6 development libraries (`Qt6Quick`, `Qt6W
 | `make local-infotainment` or `./scripts/start-starship.sh infotainment` | Infotainment window |
 | `make local-both` or `./scripts/start-starship.sh both` | Separate, movable windows for cluster and infotainment |
 | `make local-protostar` | Local cluster window + Qt 6 ProtoStar Bench |
+| `make local-both-protostar` | Local cluster + infotainment windows + Qt 6 ProtoStar Bench |
 | `make headless` or `./scripts/start-starship.sh --headless` | Both profiles render offscreen |
 
-Desktop modes use your desktop session. Add `--headless` after a profile to render that selection offscreen, for example `./scripts/start-starship.sh cluster --headless`. Offscreen modes use private Weston displays and Mesa software rendering and require Weston's headless GL backend and kiosk shell. Press Ctrl+C to stop the session. Closing either window in desktop dual mode also stops the session.
+Desktop modes use your desktop session (for local non-isolated infotainment runs, `start-starship.sh` also sets `STARSHIP_API_EXAMPLES_QML` so `crates/starship-api-examples/qml/api_examples.qml` hot-reloads on save). Add `--headless` after a profile to render that selection offscreen, for example `./scripts/start-starship.sh cluster --headless`. Offscreen modes use private Weston displays and Mesa software rendering and require Weston's headless GL backend and kiosk shell. Press Ctrl+C to stop the session. Closing either window in desktop dual mode also stops the session.
 
 In dual mode each profile gets its own runtime directory and readiness marker under `starship-*/<profile>/ready` in the runtime root. When set, `STARSHIP_VEHICLE_LOCAL_SOCKET` selects the cluster socket in dual mode.
 

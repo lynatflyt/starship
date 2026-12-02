@@ -8,35 +8,160 @@ use starship_protocol::vehicle_ipc::{
     checked_length, decode, encode, Action, CommandStatus, Request, Response, State,
 };
 use std::{
+    ffi::OsStr,
     fs, io,
-    os::unix::fs::{FileTypeExt, PermissionsExt},
+    net::SocketAddr,
+    os::unix::{
+        fs::{FileTypeExt, PermissionsExt},
+        io::AsRawFd,
+    },
     path::{Path, PathBuf},
+    pin::Pin,
     sync::Arc,
+    task::{Context as TaskContext, Poll},
     time::Duration,
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::{UnixListener, UnixStream},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
+    net::{TcpListener, TcpStream, UnixListener, UnixStream},
     sync::{watch, Semaphore},
     time::{interval_at, sleep, timeout, Instant, MissedTickBehavior},
 };
 
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
 const FEED_TIMEOUT: Duration = Duration::from_secs(3);
-const IO_TIMEOUT: Duration = Duration::from_secs(1);
+const IO_TIMEOUT: Duration = Duration::from_secs(2);
 const RETRY_INTERVAL: Duration = Duration::from_millis(250);
+const BIND_RETRY_WINDOW: Duration = Duration::from_secs(10);
 const MAX_CLIENTS: usize = 32;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Endpoint {
+    Unix(PathBuf),
+    Tcp(SocketAddr),
+}
+
+impl Endpoint {
+    pub fn parse(raw: &OsStr) -> Result<Self> {
+        if let Some(s) = raw.to_str() {
+            if let Some(addr) = s.strip_prefix("tcp://") {
+                let parsed: SocketAddr = addr
+                    .parse()
+                    .with_context(|| format!("invalid tcp vehicle endpoint {s}"))?;
+                return Ok(Self::Tcp(parsed));
+            }
+        }
+        Ok(Self::Unix(PathBuf::from(raw)))
+    }
+}
 
 #[derive(Clone)]
 pub enum Audience {
     Local(outbound::Queue),
-    Relay(Option<PathBuf>),
+    Relay(Option<Endpoint>),
     Board(outbound::Queue),
 }
 
+#[derive(Clone, Copy)]
+enum Peer {
+    Uid(u32),
+    TcpBoard,
+}
+
+enum Stream {
+    Unix(UnixStream),
+    Tcp(TcpStream),
+}
+
+impl AsyncRead for Stream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Unix(inner) => Pin::new(inner).poll_read(cx, buf),
+            Self::Tcp(inner) => Pin::new(inner).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for Stream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Unix(inner) => Pin::new(inner).poll_write(cx, buf),
+            Self::Tcp(inner) => Pin::new(inner).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Unix(inner) => Pin::new(inner).poll_flush(cx),
+            Self::Tcp(inner) => Pin::new(inner).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Unix(inner) => Pin::new(inner).poll_shutdown(cx),
+            Self::Tcp(inner) => Pin::new(inner).poll_shutdown(cx),
+        }
+    }
+}
+
+fn configure_tcp(stream: &TcpStream) {
+    let _ = stream.set_nodelay(true);
+    #[cfg(target_os = "linux")]
+    {
+        let fd = stream.as_raw_fd();
+        let one: libc::c_int = 1;
+        let idle: libc::c_int = 5;
+        let intvl: libc::c_int = 2;
+        let cnt: libc::c_int = 3;
+        unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_KEEPALIVE,
+                &one as *const _ as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+            libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_KEEPIDLE,
+                &idle as *const _ as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+            libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_KEEPINTVL,
+                &intvl as *const _ as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+            libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_KEEPCNT,
+                &cnt as *const _ as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+    }
+}
+
+enum InnerListener {
+    Unix { path: PathBuf, socket: UnixListener },
+    Tcp(TcpListener),
+}
+
 pub struct Listener {
-    path: PathBuf,
-    socket: UnixListener,
+    inner: InnerListener,
 }
 
 impl Listener {
@@ -54,13 +179,54 @@ impl Listener {
             }
         };
         let listener = Self {
-            path: path.to_owned(),
-            socket,
+            inner: InnerListener::Unix {
+                path: path.to_owned(),
+                socket,
+            },
         };
         // Directory access and the peer UID policy control who can use the socket.
         fs::set_permissions(path, fs::Permissions::from_mode(mode))
             .with_context(|| format!("set vehicle socket permissions for {}", path.display()))?;
         Ok(listener)
+    }
+
+    pub async fn bind_endpoint(endpoint: &Endpoint, mode: u32) -> Result<Self> {
+        match endpoint {
+            Endpoint::Unix(path) => Self::bind(path, mode),
+            Endpoint::Tcp(addr) => {
+                let deadline = Instant::now() + BIND_RETRY_WINDOW;
+                loop {
+                    match TcpListener::bind(*addr).await {
+                        Ok(listener) => {
+                            return Ok(Self {
+                                inner: InnerListener::Tcp(listener),
+                            });
+                        }
+                        Err(err)
+                            if err.kind() == io::ErrorKind::AddrNotAvailable
+                                && Instant::now() < deadline =>
+                        {
+                            sleep(Duration::from_millis(100)).await;
+                        }
+                        Err(err) => {
+                            return Err(err)
+                                .with_context(|| format!("bind tcp vehicle endpoint {addr}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        match &self.inner {
+            InnerListener::Tcp(listener) => listener.local_addr(),
+            InnerListener::Unix { .. } => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "unix listener has no socket address",
+            )),
+        }
     }
 
     pub async fn serve(
@@ -71,11 +237,21 @@ impl Listener {
     ) -> Result<()> {
         let slots = Arc::new(Semaphore::new(MAX_CLIENTS));
         loop {
-            let (stream, _) = self.socket.accept().await?;
-            let Ok(uid) = stream.peer_cred().map(|cred| cred.uid()) else {
-                continue;
+            let (stream, peer) = match &self.inner {
+                InnerListener::Unix { socket, .. } => {
+                    let (stream, _) = socket.accept().await?;
+                    let Ok(uid) = stream.peer_cred().map(|cred| cred.uid()) else {
+                        continue;
+                    };
+                    (Stream::Unix(stream), Peer::Uid(uid))
+                }
+                InnerListener::Tcp(listener) => {
+                    let (stream, _) = listener.accept().await?;
+                    configure_tcp(&stream);
+                    (Stream::Tcp(stream), Peer::TcpBoard)
+                }
             };
-            if grant(policy, &audience, uid).is_none() {
+            if grant(policy, &audience, peer).is_none() {
                 continue;
             }
             let Ok(slot) = slots.clone().try_acquire_owned() else {
@@ -84,7 +260,7 @@ impl Listener {
             let (policy, state, audience) = (policy.clone(), state.clone(), audience.clone());
             tokio::spawn(async move {
                 let _slot = slot;
-                if let Some(grant) = grant(&policy, &audience, uid) {
+                if let Some(grant) = grant(&policy, &audience, peer) {
                     let _ = serve_request(stream, state, grant, &policy, audience).await;
                 }
             });
@@ -94,7 +270,9 @@ impl Listener {
 
 impl Drop for Listener {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        if let InnerListener::Unix { path, .. } = &self.inner {
+            let _ = fs::remove_file(path);
+        }
     }
 }
 
@@ -119,19 +297,21 @@ fn remove_stale_socket(path: &Path) -> Result<()> {
     }
 }
 
-fn grant<'a>(policy: &'a Policy, audience: &Audience, uid: u32) -> Option<&'a Grant> {
-    match audience {
-        Audience::Local(_) | Audience::Relay(_) => policy.local.get(&uid),
-        Audience::Board(_) => policy
+fn grant<'a>(policy: &'a Policy, audience: &Audience, peer: Peer) -> Option<&'a Grant> {
+    match (audience, peer) {
+        (Audience::Local(_) | Audience::Relay(_), Peer::Uid(uid)) => policy.local.get(&uid),
+        (Audience::Local(_) | Audience::Relay(_), Peer::TcpBoard) => None,
+        (Audience::Board(_), Peer::Uid(uid)) => policy
             .board
             .as_ref()
             .filter(|board| board.uid == uid)
             .map(|board| &board.grant),
+        (Audience::Board(_), Peer::TcpBoard) => policy.board.as_ref().map(|board| &board.grant),
     }
 }
 
 async fn serve_request(
-    mut stream: UnixStream,
+    mut stream: Stream,
     mut state: watch::Receiver<State>,
     grant: &Grant,
     policy: &Policy,
@@ -154,9 +334,9 @@ async fn serve_request(
                 CommandStatus::Denied
             } else {
                 match audience {
-                    Audience::Relay(Some(path)) => match policy.board.as_ref() {
+                    Audience::Relay(Some(endpoint)) => match policy.board.as_ref() {
                         Some(board) if board.grant.permits(&action) => {
-                            forward_command(&path, board.uid, id, action).await
+                            forward_command(&endpoint, board.uid, id, action).await
                         }
                         _ => CommandStatus::Denied,
                     },
@@ -171,7 +351,7 @@ async fn serve_request(
 }
 
 async fn subscribe(
-    mut stream: UnixStream,
+    mut stream: Stream,
     state: &mut watch::Receiver<State>,
     grant: &ReadGrant,
 ) -> io::Result<()> {
@@ -203,12 +383,16 @@ async fn subscribe(
     }
 }
 
-pub async fn receive_feed(path: &Path, board: &Board, state: &watch::Sender<State>) -> Result<()> {
+pub async fn receive_feed(
+    endpoint: &Endpoint,
+    board: &Board,
+    state: &watch::Sender<State>,
+) -> Result<()> {
     let Some(grant) = &board.grant.read else {
         return std::future::pending().await;
     };
     loop {
-        let _ = receive_subscription(path, board.uid, grant, state).await;
+        let _ = receive_subscription(endpoint, board.uid, grant, state).await;
         state.send_if_modified(|view| {
             if view.cluster_connected {
                 *view = State::default();
@@ -222,12 +406,12 @@ pub async fn receive_feed(path: &Path, board: &Board, state: &watch::Sender<Stat
 }
 
 async fn receive_subscription(
-    path: &Path,
+    endpoint: &Endpoint,
     uid: u32,
     grant: &ReadGrant,
     state: &watch::Sender<State>,
 ) -> io::Result<()> {
-    let mut stream = timeout(IO_TIMEOUT, connect(path, uid, &Request::Subscribe)).await??;
+    let mut stream = timeout(IO_TIMEOUT, connect(endpoint, uid, &Request::Subscribe)).await??;
     let mut has_snapshot = false;
     loop {
         match timeout(FEED_TIMEOUT, read_frame(&mut stream)).await?? {
@@ -253,9 +437,9 @@ async fn receive_subscription(
     }
 }
 
-async fn forward_command(path: &Path, uid: u32, id: u64, action: Action) -> CommandStatus {
+async fn forward_command(endpoint: &Endpoint, uid: u32, id: u64, action: Action) -> CommandStatus {
     let exchange = async {
-        let mut stream = connect(path, uid, &Request::Command { id, action }).await?;
+        let mut stream = connect(endpoint, uid, &Request::Command { id, action }).await?;
         read_frame(&mut stream).await
     };
     match timeout(IO_TIMEOUT, exchange).await {
@@ -267,32 +451,49 @@ async fn forward_command(path: &Path, uid: u32, id: u64, action: Action) -> Comm
     }
 }
 
-async fn connect(path: &Path, uid: u32, request: &Request) -> io::Result<UnixStream> {
-    let mut stream = UnixStream::connect(path).await?;
-    if stream.peer_cred()?.uid() != uid {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "unexpected vehicle peer UID",
-        ));
-    }
+async fn connect(endpoint: &Endpoint, uid: u32, request: &Request) -> io::Result<Stream> {
+    let mut stream = match endpoint {
+        Endpoint::Unix(path) => {
+            let s = UnixStream::connect(path).await?;
+            if s.peer_cred()?.uid() != uid {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "unexpected vehicle peer UID",
+                ));
+            }
+            Stream::Unix(s)
+        }
+        Endpoint::Tcp(addr) => {
+            let s = TcpStream::connect(addr).await?;
+            configure_tcp(&s);
+            Stream::Tcp(s)
+        }
+    };
     stream.write_all(&encode(request)?).await?;
     Ok(stream)
 }
 
-async fn read_frame<T: DeserializeOwned>(stream: &mut UnixStream) -> io::Result<T> {
+async fn read_frame<T: DeserializeOwned>(stream: &mut Stream) -> io::Result<T> {
     let mut payload = vec![0; checked_length(stream.read_u32().await?)?];
     stream.read_exact(&mut payload).await?;
     decode(&payload)
 }
 
-async fn write_response(stream: &mut UnixStream, response: &Response) -> io::Result<()> {
+async fn write_response(stream: &mut Stream, response: &Response) -> io::Result<()> {
     timeout(IO_TIMEOUT, stream.write_all(&encode(response)?)).await?
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::net::UnixListener as StdUnixListener;
+    use serde_json::json;
+    use starship_protocol::{
+        protostar::{Adapter, Reading, Snapshot, WriteMode},
+        vehicle_signals::VehicleSignal,
+    };
+    use std::{
+        collections::BTreeMap, ffi::OsString, os::unix::net::UnixListener as StdUnixListener,
+    };
 
     #[tokio::test]
     async fn bind_replaces_stale_socket_but_rejects_active_or_non_socket() {
@@ -312,6 +513,193 @@ mod tests {
         assert!(Listener::bind(&file, 0o660).is_err());
         assert_eq!(fs::read(&file).unwrap(), b"keep");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_tcp_and_unix_endpoints() {
+        assert_eq!(
+            Endpoint::parse(&OsString::from("tcp://10.42.0.1:9402")).unwrap(),
+            Endpoint::Tcp("10.42.0.1:9402".parse().unwrap())
+        );
+        assert_eq!(
+            Endpoint::parse(&OsString::from("/run/starship-vehicle/board.sock")).unwrap(),
+            Endpoint::Unix(PathBuf::from("/run/starship-vehicle/board.sock"))
+        );
+        assert!(Endpoint::parse(&OsString::from("tcp://not-a-valid-addr")).is_err());
+    }
+
+    #[tokio::test]
+    async fn tcp_board_endpoint_relays_state_commands_and_reconnects() {
+        let my_uid = unsafe { libc::geteuid() };
+        let signals: std::collections::BTreeSet<String> = VehicleSignal::ALL
+            .iter()
+            .map(|s| s.name().to_owned())
+            .collect();
+        let policy_json = json!({
+            "local": {
+                my_uid.to_string(): {
+                    "read": { "signals": signals },
+                    "commands": ["set_cabin_temperature"]
+                }
+            },
+            "board": {
+                "uid": 0,
+                "grant": {
+                    "read": { "signals": signals },
+                    "commands": ["set_cabin_temperature"]
+                }
+            }
+        });
+        let cluster_policy: Arc<Policy> =
+            Arc::new(serde_json::from_value(policy_json.clone()).unwrap());
+        let radio_policy: Arc<Policy> = Arc::new(serde_json::from_value(policy_json).unwrap());
+
+        let dir = std::env::temp_dir().join(format!("vehicled-tcp-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let local_sock = dir.join("vehicle.sock");
+
+        let board_listener =
+            Listener::bind_endpoint(&Endpoint::Tcp("127.0.0.1:0".parse().unwrap()), 0o660)
+                .await
+                .unwrap();
+        let tcp_addr = board_listener.local_addr().unwrap();
+        let board_ep = Endpoint::Tcp(tcp_addr);
+
+        let mut initial_signals = BTreeMap::new();
+        initial_signals.insert(
+            "vehicle.speed".to_owned(),
+            Some(Reading::Current(json!(55.0))),
+        );
+        let cluster_state = State {
+            cluster_connected: true,
+            adapter_connected: true,
+            source_ready: true,
+            adapter: Some(starship_protocol::vehicle_ipc::AdapterDetails {
+                adapter: Adapter {
+                    name: "Sim".into(),
+                    profile: "sim.basic".into(),
+                    firmware_version: "1.0".into(),
+                },
+                protocol_version: "1.0".into(),
+                write_mode: WriteMode::ListenOnly,
+            }),
+            signals: initial_signals,
+        };
+        let (cluster_tx, cluster_rx) = watch::channel(cluster_state);
+        let (cluster_queue, mut cluster_cmds) = outbound::channel();
+        cluster_cmds.open();
+
+        let cluster_srv = tokio::spawn({
+            let policy = cluster_policy.clone();
+            let q = cluster_queue.clone();
+            async move {
+                board_listener
+                    .serve(cluster_rx, &policy, Audience::Board(q))
+                    .await
+            }
+        });
+        let cmd_handler = tokio::spawn(async move {
+            if let Some(cmd) = cluster_cmds.recv().await {
+                cmd.dispatch(|_| CommandStatus::Unsupported);
+            }
+        });
+
+        let (radio_tx, radio_rx) = watch::channel(State::default());
+        let local_listener = Listener::bind(&local_sock, 0o660).unwrap();
+        let feed_task = tokio::spawn({
+            let ep = board_ep.clone();
+            let p = radio_policy.clone();
+            let tx = radio_tx.clone();
+            async move { receive_feed(&ep, p.board.as_ref().unwrap(), &tx).await }
+        });
+        let local_task = tokio::spawn({
+            let ep = board_ep.clone();
+            let p = radio_policy.clone();
+            let rx = radio_rx.clone();
+            async move {
+                local_listener
+                    .serve(rx, &p, Audience::Relay(Some(ep)))
+                    .await
+            }
+        });
+
+        // Wait until infotainment receives snapshot over TCP
+        for _ in 0..40 {
+            if radio_rx.borrow().cluster_connected {
+                break;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+        assert!(radio_rx.borrow().cluster_connected);
+
+        // Query local vehicle.sock for GetState and Command
+        let mut s = Stream::Unix(UnixStream::connect(&local_sock).await.unwrap());
+        s.write_all(&encode(&Request::GetState).unwrap())
+            .await
+            .unwrap();
+        let resp: Response = read_frame(&mut s).await.unwrap();
+        match resp {
+            Response::State { state } => {
+                assert!(state.cluster_connected);
+                assert!(state.adapter.is_none());
+                assert!(state.signals.contains_key("vehicle.speed"));
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+
+        let mut s2 = Stream::Unix(UnixStream::connect(&local_sock).await.unwrap());
+        s2.write_all(
+            &encode(&Request::Command {
+                id: 9,
+                action: Action::SetCabinTemperature {
+                    tenths_celsius: 215,
+                },
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let cmd_resp: Response = read_frame(&mut s2).await.unwrap();
+        assert!(matches!(
+            cmd_resp,
+            Response::CommandResult {
+                id: 9,
+                status: CommandStatus::Unsupported
+            }
+        ));
+
+        // Simulate cluster disconnect & verify clean reset + reconnect
+        cluster_srv.abort();
+        drop(cluster_tx);
+        for _ in 0..80 {
+            if !radio_rx.borrow().cluster_connected {
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+        assert!(!radio_rx.borrow().cluster_connected);
+
+        let board_listener2 = Listener::bind_endpoint(&board_ep, 0o660).await.unwrap();
+        let (_tx2, rx2) = watch::channel(State::from(&Snapshot::default()));
+        let cluster_srv2 = tokio::spawn(async move {
+            board_listener2
+                .serve(rx2, &cluster_policy, Audience::Board(cluster_queue))
+                .await
+        });
+        for _ in 0..60 {
+            if radio_rx.borrow().cluster_connected {
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+        assert!(radio_rx.borrow().cluster_connected);
+
+        cluster_srv2.abort();
+        cmd_handler.abort();
+        feed_task.abort();
+        local_task.abort();
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -15,7 +15,7 @@ error_log="/var/log/starship-vehicled.log"
 
 depend() {
     need localmount
-    after starship-dev-overlay modules
+    after starship-dev-overlay starship-board-net modules
 }
 
 start_pre() {

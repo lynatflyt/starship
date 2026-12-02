@@ -166,11 +166,11 @@ impl Starship {
                 (width, height - status - settings).into(),
             ),
             AppletRole::ClusterWidget => {
-                // Allocate 60% of the display width centered in the main zone, rendered under everything.
+                // Allocate the right 50% of the display width in the main zone, rendered under everything.
                 let main_h = (height - status - settings).max(1);
-                let widget_w = ((width * 60) / 100).max(1);
-                let widget_x = (width - widget_w) / 2;
-                Rectangle::new((widget_x, status).into(), (widget_w, main_h).into())
+                let left_w = width / 2;
+                let widget_w = (width - left_w).max(1);
+                Rectangle::new((left_w, status).into(), (widget_w, main_h).into())
             }
         }
     }

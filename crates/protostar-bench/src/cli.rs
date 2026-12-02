@@ -13,6 +13,7 @@ pub struct Options {
     pub group: Option<u32>,
     pub connect_socket: Option<PathBuf>,
     pub cluster: bool,
+    pub both: bool,
     pub vehicled: Option<PathBuf>,
     pub vehicle_socket: Option<PathBuf>,
     pub start_detached: bool,
@@ -28,6 +29,7 @@ const USAGE: &str = "Usage: protostar-bench [OPTIONS]
   --group GID              Restrict PTY group ownership
   --connect-socket PATH    Connect to a QEMU chardev Unix socket instead of creating a PTY
   --cluster                Launch managed starship-vehicled and starshipd cluster
+  --both                   Launch managed starship-vehicled and starshipd cluster + infotainment
   --vehicled PATH          Override starship-vehicled binary path
   --vehicle-socket PATH    Subscribe to an external starship-vehicled IPC socket
   --start-detached         Start without initially attaching the PTY";
@@ -52,6 +54,7 @@ impl Options {
             group: None,
             connect_socket: None,
             cluster: false,
+            both: false,
             vehicled: None,
             vehicle_socket: None,
             start_detached: false,
@@ -117,6 +120,7 @@ impl Options {
                 }
                 "--connect-socket" => opts.connect_socket = Some(PathBuf::from(next(&mut i, arg)?)),
                 "--cluster" => opts.cluster = true,
+                "--both" => opts.both = true,
                 "--vehicled" => opts.vehicled = Some(PathBuf::from(next(&mut i, arg)?)),
                 "--vehicle-socket" => opts.vehicle_socket = Some(PathBuf::from(next(&mut i, arg)?)),
                 "--start-detached" => opts.start_detached = true,
@@ -126,11 +130,12 @@ impl Options {
         }
 
         let host_targets = usize::from(opts.cluster)
+            + usize::from(opts.both)
             + usize::from(opts.vehicled.is_some())
             + usize::from(opts.vehicle_socket.is_some());
         ensure!(
             host_targets <= 1,
-            "--cluster, --vehicled, and --vehicle-socket are mutually exclusive"
+            "--cluster, --both, --vehicled, and --vehicle-socket are mutually exclusive"
         );
         ensure!(
             !(opts.start_detached
@@ -142,7 +147,7 @@ impl Options {
             "--group applies only to local PTY mode"
         );
         ensure!(
-            !(opts.connect_socket.is_some() && (opts.cluster || opts.vehicled.is_some())),
+            !(opts.connect_socket.is_some() && (opts.cluster || opts.both || opts.vehicled.is_some())),
             "--connect-socket cannot be combined with local managed processes"
         );
         Ok(opts)

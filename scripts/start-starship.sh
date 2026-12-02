@@ -4,7 +4,7 @@ set -eu
 usage() {
     printf 'Usage: %s cluster|infotainment|both [--headless]\n' "$0"
     printf '       %s --headless (render both profiles offscreen)\n' "$0"
-    printf '       %s cluster --protostar (start the cluster and ProtoStar Bench)\n' "$0"
+    printf '       %s cluster|both --protostar (start cluster [or both] and ProtoStar Bench)\n' "$0"
 }
 
 case "$#:${1:-}:${2:-}" in
@@ -15,7 +15,7 @@ case "$#:${1:-}:${2:-}" in
     1:--headless:)
         set -- both --headless
         ;;
-    1:cluster:|1:infotainment:|1:both:|2:cluster:--headless|2:infotainment:--headless|2:both:--headless|2:cluster:--protostar)
+    1:cluster:|1:infotainment:|1:both:|2:cluster:--headless|2:infotainment:--headless|2:both:--headless|2:cluster:--protostar|2:both:--protostar)
         ;;
     *)
         usage >&2
@@ -36,7 +36,11 @@ if [ "$profile" = infotainment ]; then
     vehicled_role=infotainment
 else
     if [ "$profile" = both ]; then
-        build -p starship-shell -p starship-api-examples
+        if [ "${2:-}" = --protostar ]; then
+            build -p starship-shell -p starship-api-examples -p protostar-bench
+        else
+            build -p starship-shell -p starship-api-examples
+        fi
     elif [ "${2:-}" = --protostar ]; then
         build -p starship-shell -p protostar-bench
     else
@@ -48,9 +52,19 @@ else
     fi
 fi
 
+if [ "${STARSHIP_ISOLATE_USERS:-0}" != 1 ] && [ -z "${STARSHIP_API_EXAMPLES_QML+x}" ]; then
+    if [ "$profile" = infotainment ] || [ "$profile" = both ]; then
+        export STARSHIP_API_EXAMPLES_QML="$PWD/crates/starship-api-examples/qml/api_examples.qml"
+    fi
+fi
+
 bin_dir=${CARGO_TARGET_DIR:-target}/debug
 if [ "${2:-}" = --protostar ]; then
-    exec "$bin_dir/protostar-bench" --cluster
+    if [ "$profile" = both ]; then
+        exec "$bin_dir/protostar-bench" --both
+    else
+        exec "$bin_dir/protostar-bench" --cluster
+    fi
 fi
 
 scratch=

@@ -50,6 +50,7 @@ fn main() {
         "cpp/widget_bridge.h",
         "cpp/widget_window.hpp",
         "cpp/widget_window.cpp",
+        "qml/api_examples.qml",
     ] {
         println!("cargo:rerun-if-changed={file}");
     }

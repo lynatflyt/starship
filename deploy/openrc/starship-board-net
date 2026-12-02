@@ -1,0 +1,53 @@
+#!/sbin/openrc-run
+
+name="starship-board-net"
+description="Configure dedicated Starship inter-board Ethernet interface"
+
+depend() {
+    need localmount
+    after modules udev udev-trigger
+    before starship-vehicled starshipd
+}
+
+find_board_iface() {
+    addr_file=""
+    mac=""
+    iface=""
+    for addr_file in /sys/class/net/*/address; do
+        [ -r "${addr_file}" ] || continue
+        read -r mac < "${addr_file}" || continue
+        if [ "${mac}" = "${STARSHIP_BOARD_MAC:-}" ]; then
+            iface="${addr_file%/address}"
+            printf '%s\n' "${iface##*/}"
+            return 0
+        fi
+    done
+    return 1
+}
+
+start() {
+    ebegin "Configuring Starship board network (${STARSHIP_BOARD_CIDR:-unset})"
+    if [ -z "${STARSHIP_BOARD_MAC:-}" ] || [ -z "${STARSHIP_BOARD_CIDR:-}" ]; then
+        eend 1 "STARSHIP_BOARD_MAC and STARSHIP_BOARD_CIDR must be set"
+        return 1
+    fi
+
+    iface=""
+    tries=0
+    while [ "${tries}" -lt 50 ]; do
+        if iface="$(find_board_iface)"; then
+            break
+        fi
+        tries=$((tries + 1))
+        sleep 0.1
+    done
+
+    if [ -z "${iface}" ]; then
+        ewarn "Starship board NIC (${STARSHIP_BOARD_MAC}) not present"
+        eend 0
+        return 0
+    fi
+
+    ip link set "${iface}" up && ip addr replace "${STARSHIP_BOARD_CIDR}" dev "${iface}"
+    eend $?
+}

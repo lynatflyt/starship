@@ -114,6 +114,7 @@ else
 fi
 chmod 0755 "${STAGE}/usr/local/bin/"*
 
+cp "deploy/openrc/starship-board-net" "${STAGE}/etc/init.d/starship-board-net"
 cp "deploy/openrc/starship-dev-overlay" "${STAGE}/etc/init.d/starship-dev-overlay"
 cp "deploy/openrc/starship-vehicled" "${STAGE}/etc/init.d/starship-vehicled"
 cp "deploy/openrc/starshipd" "${STAGE}/etc/init.d/starshipd"
@@ -124,12 +125,16 @@ command_args="-u starship-display -g starship-display"
 EOF
 
 if [ "${PROFILE}" = "cluster" ]; then
+    cat > "${STAGE}/etc/conf.d/starship-board-net" <<'EOF'
+STARSHIP_BOARD_MAC="52:54:00:42:00:01"
+STARSHIP_BOARD_CIDR="10.42.0.1/24"
+EOF
     cat > "${STAGE}/etc/conf.d/starship-vehicled" <<'EOF'
 STARSHIP_PROFILE="cluster"
 STARSHIP_VEHICLED_USER="starship-cluster-vehicled"
 STARSHIP_VEHICLE_LOCAL_SOCKET="/run/starship-vehicle/vehicle.sock"
 STARSHIP_VEHICLE_POLICY="/etc/starship/vehicle-policy.json"
-STARSHIP_VEHICLE_BOARD_SOCKET="/run/starship-vehicle/board.sock"
+STARSHIP_VEHICLE_BOARD_SOCKET="tcp://10.42.0.1:9402"
 STARSHIP_PROTOSTAR_DEVICE="/dev/ttyUSB0"
 EOF
     cat > "${STAGE}/etc/conf.d/starshipd" <<'EOF'
@@ -137,23 +142,27 @@ STARSHIP_PROFILE="cluster"
 STARSHIP_DISPLAY_FLAG="--drm"
 STARSHIP_VEHICLE_LOCAL_SOCKET="/run/starship-vehicle/vehicle.sock"
 STARSHIP_VEHICLE_OPENRC_SERVICE="starship-vehicled"
-STARSHIP_WIDGET_BOARD_SOCKET="/run/starship/widget-board.sock"
+STARSHIP_WIDGET_BOARD_SOCKET="tcp://10.42.0.1:9401"
 export MESA_LOADER_DRIVER_OVERRIDE="zink"
 export GALLIUM_DRIVER="zink"
 EOF
 else
+    cat > "${STAGE}/etc/conf.d/starship-board-net" <<'EOF'
+STARSHIP_BOARD_MAC="52:54:00:42:00:02"
+STARSHIP_BOARD_CIDR="10.42.0.2/24"
+EOF
     cat > "${STAGE}/etc/conf.d/starship-vehicled" <<'EOF'
 STARSHIP_PROFILE="infotainment"
 STARSHIP_VEHICLED_USER="starship-infotainment-vehicled"
 STARSHIP_VEHICLE_LOCAL_SOCKET="/run/starship-vehicle/vehicle.sock"
 STARSHIP_VEHICLE_POLICY="/etc/starship/vehicle-policy.json"
-STARSHIP_VEHICLE_BOARD_SOCKET="/run/starship-vehicle/board.sock"
+STARSHIP_VEHICLE_BOARD_SOCKET="tcp://10.42.0.1:9402"
 EOF
     cat > "${STAGE}/etc/conf.d/starshipd" <<'EOF'
 STARSHIP_PROFILE="infotainment"
 STARSHIP_DISPLAY_FLAG="--drm"
 STARSHIP_VEHICLE_LOCAL_SOCKET="/run/starship-vehicle/vehicle.sock"
-STARSHIP_WIDGET_BOARD_SOCKET="/run/starship/widget-board.sock"
+STARSHIP_WIDGET_BOARD_SOCKET="tcp://10.42.0.1:9401"
 export MESA_LOADER_DRIVER_OVERRIDE="zink"
 export GALLIUM_DRIVER="zink"
 EOF
@@ -292,6 +301,8 @@ ensure_user 10005 10005 starship-infotainment-vehicled starship-infotainment-veh
 ensure_user 10007 10007 starship-infotainment-ui starship-infotainment-ui
 addgroup starship-cluster-vehicled starship-vehicle-clients 2>/dev/null || true
 addgroup starship-cluster-ui starship-vehicle-clients 2>/dev/null || true
+addgroup starship-infotainment-vehicled starship-vehicle-clients 2>/dev/null || true
+addgroup starship-infotainment-ui starship-vehicle-clients 2>/dev/null || true
 
 wget -qO /tmp/payload.tar.gz "${HOST_URL}/payload.tar.gz"
 tar -xzf /tmp/payload.tar.gz -C /
@@ -305,23 +316,7 @@ cat > /etc/ssh/sshd_config.d/99-starship-dev.conf <<'SSH'
 PermitRootLogin prohibit-password
 PubkeyAuthentication yes
 SSH
-# OpenSSH uses the TCP direction setting for StreamLocal channels too.
-if [ "${PROFILE}" = cluster ]; then
-    cat > /etc/ssh/sshd_config.d/90-starship-board-link.conf <<'SSH'
-Match User root
-    AllowTcpForwarding local
-    AllowStreamLocalForwarding local
-Match all
-SSH
-else
-    cat > /etc/ssh/sshd_config.d/90-starship-board-link.conf <<'SSH'
-Match User root
-    AllowTcpForwarding remote
-    AllowStreamLocalForwarding remote
-    PermitListen none
-Match all
-SSH
-fi
+rm -f /etc/ssh/sshd_config.d/90-starship-board-link.conf
 if [ -f /etc/ssh/sshd_config ] && ! grep -q '^Include /etc/ssh/sshd_config.d' /etc/ssh/sshd_config; then
     sed -i '1i Include /etc/ssh/sshd_config.d/*.conf' /etc/ssh/sshd_config
 fi
@@ -357,6 +352,7 @@ rc-update del swap boot 2>/dev/null || true
 
 rc-update add seatd default
 rc-update add sshd default
+rc-update add starship-board-net default
 rc-update add starship-dev-overlay default
 rc-update add starship-vehicled default
 rc-update add starshipd default

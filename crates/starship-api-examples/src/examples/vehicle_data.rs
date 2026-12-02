@@ -65,6 +65,7 @@ struct StateInner {
     last_command: String,
     raw_json: String,
     next_cmd_id: u64,
+    showing_command_result: bool,
     signals: Vec<SignalRow>,
 }
 
@@ -92,6 +93,7 @@ impl VehicleDataModule {
                 raw_json: "Click 'Request State (GetState)' to query vehicle.sock on demand.\n\nNote: Access depends on starship-vehicled UID policy and socket permissions."
                     .to_owned(),
                 next_cmd_id: 1,
+                showing_command_result: false,
                 signals: project_signal_rows(None),
             }),
         })
@@ -133,6 +135,7 @@ impl VehicleDataModule {
         let mut guard = self.inner.lock().expect("vehicle data mutex");
         guard.socket_path = socket_path;
         guard.last_latency = format!("{elapsed_ms:.2} ms");
+        guard.showing_command_result = false;
 
         match result {
             Ok(Response::State { state }) => {
@@ -165,6 +168,57 @@ impl VehicleDataModule {
             }
         }
         Ok(())
+    }
+
+    pub fn refresh_passive(&self) {
+        {
+            let guard = self.inner.lock().expect("vehicle data mutex");
+            if guard.subscribing {
+                return;
+            }
+        }
+        let socket_path = resolve_vehicle_socket();
+        let started = Instant::now();
+        let result = query_once(&socket_path, &Request::GetState);
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+
+        let mut guard = self.inner.lock().expect("vehicle data mutex");
+        if guard.subscribing {
+            return;
+        }
+        guard.socket_path = socket_path;
+        match result {
+            Ok(Response::State { state }) => {
+                apply_state(&mut guard, &state);
+                if guard.last_latency == "—" {
+                    guard.last_latency = format!("{elapsed_ms:.2} ms");
+                }
+                if !guard.showing_command_result {
+                    guard.raw_json =
+                        serde_json::to_string_pretty(&state).unwrap_or_else(|_| "{}".to_owned());
+                }
+            }
+            Ok(Response::Denied) => {
+                guard.status_label = "Policy Denied".to_owned();
+                guard.status_tone = "err".to_owned();
+                guard.cluster_connected = false;
+                guard.adapter_connected = false;
+                guard.source_ready = false;
+                guard.adapter_summary = "Read access denied by vehicle policy".to_owned();
+                guard.signals = project_signal_rows(None);
+            }
+            Ok(_) => {}
+            Err(err) => {
+                let (label, detail) = classify_io_error(&err);
+                guard.status_label = label.to_owned();
+                guard.status_tone = "err".to_owned();
+                guard.cluster_connected = false;
+                guard.adapter_connected = false;
+                guard.source_ready = false;
+                guard.adapter_summary = detail;
+                guard.signals = project_signal_rows(None);
+            }
+        }
     }
 
     fn toggle_subscribe(self: &Arc<Self>) -> Result<(), String> {
@@ -221,6 +275,7 @@ impl VehicleDataModule {
             return;
         }
 
+        let mut received_any = false;
         loop {
             {
                 let guard = self.inner.lock().expect("vehicle data mutex");
@@ -230,15 +285,18 @@ impl VehicleDataModule {
             }
             match read_response(&mut stream) {
                 Ok(Response::State { state }) => {
+                    received_any = true;
                     let mut guard = self.inner.lock().expect("vehicle data mutex");
                     if guard.subscribe_gen != gen || !guard.subscribing {
                         return;
                     }
                     apply_state(&mut guard, &state);
+                    guard.showing_command_result = false;
                     guard.raw_json =
                         serde_json::to_string_pretty(&state).unwrap_or_else(|_| "{}".to_owned());
                 }
                 Ok(Response::Heartbeat) => {
+                    received_any = true;
                     let mut guard = self.inner.lock().expect("vehicle data mutex");
                     if guard.subscribe_gen != gen || !guard.subscribing {
                         return;
@@ -269,9 +327,24 @@ impl VehicleDataModule {
                     let mut guard = self.inner.lock().expect("vehicle data mutex");
                     if guard.subscribe_gen == gen && guard.subscribing {
                         guard.subscribing = false;
-                        let (label, detail) = classify_io_error(&err);
+                        let (label, tone, detail) = if received_any
+                            && matches!(
+                                err.kind(),
+                                io::ErrorKind::UnexpectedEof
+                                    | io::ErrorKind::ConnectionReset
+                                    | io::ErrorKind::BrokenPipe
+                            ) {
+                            (
+                                "Feed Closed",
+                                "warn",
+                                "vehicled closed active stream (daemon restarted or stopped)".to_owned(),
+                            )
+                        } else {
+                            let (label, detail) = classify_io_error(&err);
+                            (label, "err", detail)
+                        };
                         guard.status_label = label.to_owned();
-                        guard.status_tone = "err".to_owned();
+                        guard.status_tone = tone.to_owned();
                         guard.raw_json = format!("Subscription ended: {detail}\n\n{err}");
                     }
                     return;
@@ -299,6 +372,7 @@ impl VehicleDataModule {
 
         let mut guard = self.inner.lock().expect("vehicle data mutex");
         guard.last_latency = format!("{elapsed_ms:.2} ms");
+        guard.showing_command_result = true;
 
         match result {
             Ok(Response::CommandResult { id, status }) => {

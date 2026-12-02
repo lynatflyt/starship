@@ -816,7 +816,10 @@ void BenchWindow::renderSnapshot(const QString &jsonText) {
 
     QString receiverLabel = QStringLiteral("External receiver");
     QString receiverChipText = QStringLiteral("External / QEMU");
-    if (receiver == QStringLiteral("cluster")) {
+    if (receiver == QStringLiteral("both")) {
+        receiverLabel = QStringLiteral("Shared with Starship cluster + infotainment windows (starship-vehicled + starshipd)");
+        receiverChipText = QStringLiteral("Both + Bench");
+    } else if (receiver == QStringLiteral("cluster")) {
         receiverLabel = QStringLiteral("Shared with Starship cluster window (starship-vehicled + starshipd)");
         receiverChipText = QStringLiteral("Cluster + Bench");
     } else if (receiver == QStringLiteral("standalone")) {

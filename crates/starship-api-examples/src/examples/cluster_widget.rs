@@ -3,9 +3,9 @@ use sha2::{Digest, Sha256};
 use starship_common::widget_ctl::recv_with_fds;
 use starship_protocol::widget_ipc::{
     checked_control_length, decode_control, encode_control, DataChannel, DataPacket,
-    DataPacketHeader, HostEvent, HostRequest, Sha256Digest, WidgetControlMsg, ABI_VERSION,
-    DATA_FLAG_EOF, DATA_FLAG_LATEST_WINS, MAX_BUNDLE_BYTES, MAX_DATA_PACKET_BYTES,
-    WIDGET_HOST_SOCKET,
+    DataPacketHeader, DenyReason, HostEvent, HostRequest, Sha256Digest, WidgetControlMsg,
+    ABI_VERSION, DATA_FLAG_EOF, DATA_FLAG_LATEST_WINS, MAX_BUNDLE_BYTES, MAX_DATA_PACKET_BYTES,
+    WIDGET_BOARD_SOCKET, WIDGET_HOST_SOCKET,
 };
 use std::{
     collections::VecDeque,
@@ -13,7 +13,7 @@ use std::{
     io::{self, Read, Write},
     os::{
         fd::{AsRawFd, OwnedFd},
-        unix::net::UnixStream,
+        unix::{fs::FileTypeExt, net::UnixStream},
     },
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -27,6 +27,8 @@ const MAX_EVENTS: usize = 40;
 #[derive(Clone, Serialize)]
 pub struct ClusterWidgetSnapshot {
     pub host_socket: String,
+    pub host_socket_ready: bool,
+    pub board_socket_present: bool,
     pub bundle_status: String,
     pub bundle_sha_short: String,
     pub active: bool,
@@ -98,6 +100,8 @@ struct BundleInfo {
 struct StateInner {
     generation: u64,
     host_socket: PathBuf,
+    host_socket_ready: bool,
+    board_socket_present: bool,
     bundle_status: String,
     bundle_sha_short: String,
     active: bool,
@@ -140,6 +144,8 @@ pub struct ClusterWidgetModule {
 impl ClusterWidgetModule {
     pub fn new() -> Arc<Self> {
         let host_socket = resolve_host_socket();
+        let host_socket_ready = is_socket_path(&host_socket);
+        let board_socket_present = resolve_board_socket().is_some_and(|p| p.exists());
         let (bundle_status, bundle_sha_short) = match load_widget_bundle() {
             Ok(info) => {
                 let mb = info.bytes.len() as f64 / (1024.0 * 1024.0);
@@ -169,6 +175,8 @@ impl ClusterWidgetModule {
             inner: Mutex::new(StateInner {
                 generation: 0,
                 host_socket,
+                host_socket_ready,
+                board_socket_present,
                 bundle_status,
                 bundle_sha_short,
                 active: false,
@@ -202,10 +210,22 @@ impl ClusterWidgetModule {
         module
     }
 
+    pub fn refresh_link_status(&self) {
+        let host_socket = resolve_host_socket();
+        let host_socket_ready = is_socket_path(&host_socket);
+        let board_socket_present = resolve_board_socket().is_some_and(|p| p.exists());
+        let mut guard = self.inner.lock().expect("cluster widget mutex");
+        guard.host_socket = host_socket;
+        guard.host_socket_ready = host_socket_ready;
+        guard.board_socket_present = board_socket_present;
+    }
+
     pub fn snapshot(&self) -> ClusterWidgetSnapshot {
         let guard = self.inner.lock().expect("cluster widget mutex");
         ClusterWidgetSnapshot {
             host_socket: guard.host_socket.display().to_string(),
+            host_socket_ready: guard.host_socket_ready,
+            board_socket_present: guard.board_socket_present,
             bundle_status: guard.bundle_status.clone(),
             bundle_sha_short: guard.bundle_sha_short.clone(),
             active: guard.active,
@@ -399,12 +419,17 @@ impl ClusterWidgetModule {
                 upload_needed,
             } => (session_id, upload_needed),
             HostEvent::Denied { reason } => {
-                self.fail_session(
-                    generation,
-                    format!("Denied: {reason:?}"),
-                    "denied",
-                    format!("HostEvent::Denied({reason:?})"),
-                );
+                let (phase, detail) = match reason {
+                    DenyReason::ClusterUnavailable => (
+                        "Cluster Offline".to_owned(),
+                        "HostEvent::Denied(ClusterUnavailable) — cluster widget board endpoint unreachable (ensure cluster VM is running)".to_owned(),
+                    ),
+                    other => (
+                        format!("Denied: {other:?}"),
+                        format!("HostEvent::Denied({other:?})"),
+                    ),
+                };
+                self.fail_session(generation, phase, "denied", detail);
                 return;
             }
             HostEvent::UploadFailed { session_id, reason } => {
@@ -492,12 +517,18 @@ impl ClusterWidgetModule {
             thread::spawn(move || {
                 let mut file = fs::File::from(up_fd);
                 if let Err(err) = file.write_all(&bytes) {
-                    module.fail_session(
-                        generation,
-                        "Upload Error",
-                        "err",
-                        format!("Write upload_fd failed: {err}"),
-                    );
+                    let still_active = {
+                        let guard = module.inner.lock().expect("cluster widget mutex");
+                        guard.generation == generation && guard.active
+                    };
+                    if still_active {
+                        module.fail_session(
+                            generation,
+                            "Upload Error",
+                            "err",
+                            format!("Write upload_fd failed: {err}"),
+                        );
+                    }
                 }
                 // Closing `file` signals EOF to widget-host so cluster finalizes the memfd.
             });
@@ -871,6 +902,35 @@ fn resolve_host_socket() -> PathBuf {
         return direct;
     }
     PathBuf::from("/run/starship").join(WIDGET_HOST_SOCKET)
+}
+
+fn resolve_board_socket() -> Option<PathBuf> {
+    if let Some(path) = env::var_os("STARSHIP_WIDGET_BOARD_SOCKET") {
+        if path.to_str().is_some_and(|s| s.starts_with("tcp://")) {
+            return None;
+        }
+        return Some(PathBuf::from(path));
+    }
+    let candidate = PathBuf::from("/run/starship").join(WIDGET_BOARD_SOCKET);
+    if candidate.exists() {
+        return Some(candidate);
+    }
+    if let Some(runtime) = env::var_os("XDG_RUNTIME_DIR") {
+        let runtime_dir = PathBuf::from(runtime);
+        if let Some(parent) = runtime_dir.parent() {
+            let parent_sock = parent.join(WIDGET_BOARD_SOCKET);
+            if parent_sock.exists() {
+                return Some(parent_sock);
+            }
+        }
+    }
+    None
+}
+
+fn is_socket_path(path: &PathBuf) -> bool {
+    fs::symlink_metadata(path)
+        .map(|meta| meta.file_type().is_socket())
+        .unwrap_or(false)
 }
 
 fn load_widget_bundle() -> Result<BundleInfo, String> {

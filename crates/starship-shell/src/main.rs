@@ -17,6 +17,9 @@ use std::{
 
 const FEED_TIMEOUT: Duration = Duration::from_secs(3);
 const RETRY_INTERVAL: Duration = Duration::from_millis(250);
+const WIDGET_STATE_SOCKET_ENV: &str = "STARSHIP_CLUSTER_WIDGET_STATE_SOCKET";
+const CLUSTER_QML_BYTES: &[u8] = include_bytes!("../qml/cluster.qml");
+const ALLO_FONT_BYTES: &[u8] = include_bytes!("../assets/Allo_Variable.ttf");
 
 #[repr(C)]
 struct ClusterModelHandle {
@@ -32,15 +35,23 @@ extern "C" {
         details: *const c_char,
         capabilities: *const c_char,
         speed: *const c_char,
+        speed_kmh: f64,
+        speed_valid: bool,
+        speed_stale: bool,
         door: *const c_char,
         door_open: bool,
         rpm: *const c_char,
         driver_lock: *const c_char,
     ) -> bool;
+    fn cluster_model_set_widget_active(handle: *mut ClusterModelHandle, active: bool) -> bool;
     fn cluster_run_qt(
         argc: c_int,
         argv: *mut *mut c_char,
         handle: *mut ClusterModelHandle,
+        qml_data: *const u8,
+        qml_len: usize,
+        font_data: *const u8,
+        font_len: usize,
     ) -> c_int;
     fn cluster_model_destroy(handle: *mut ClusterModelHandle);
 }
@@ -77,6 +88,9 @@ impl ModelBridge {
                 c_details.as_ptr(),
                 c_caps.as_ptr(),
                 c_speed.as_ptr(),
+                view.speed_kmh,
+                view.speed_valid,
+                view.speed_stale,
                 c_door.as_ptr(),
                 view.door_open,
                 c_rpm.as_ptr(),
@@ -85,13 +99,27 @@ impl ModelBridge {
         }
     }
 
+    fn set_widget_active(&self, active: bool) -> bool {
+        unsafe { cluster_model_set_widget_active(self.ptr, active) }
+    }
+
     fn run_qt(&self) -> i32 {
         let c_args: Vec<CString> = env::args().map(|arg| to_cstring(&arg)).collect();
         let mut ptrs: Vec<*mut c_char> = c_args
             .iter()
             .map(|arg| arg.as_ptr() as *mut c_char)
             .collect();
-        unsafe { cluster_run_qt(ptrs.len() as c_int, ptrs.as_mut_ptr(), self.ptr) }
+        unsafe {
+            cluster_run_qt(
+                ptrs.len() as c_int,
+                ptrs.as_mut_ptr(),
+                self.ptr,
+                CLUSTER_QML_BYTES.as_ptr(),
+                CLUSTER_QML_BYTES.len(),
+                ALLO_FONT_BYTES.as_ptr(),
+                ALLO_FONT_BYTES.len(),
+            )
+        }
     }
 }
 
@@ -111,6 +139,9 @@ struct ClusterView {
     details: String,
     capabilities: String,
     speed: String,
+    speed_kmh: f64,
+    speed_valid: bool,
+    speed_stale: bool,
     door: String,
     door_open: bool,
     rpm: String,
@@ -160,11 +191,14 @@ fn format_snapshot(snapshot: Option<State>) -> ClusterView {
         .collect::<Vec<_>>()
         .join(" · ");
 
-    let speed = match snapshot.reading(VehicleSignal::Chassis(ChassisSignal::Speed)) {
-        Some(Reading::Current(VehicleValue::SpeedKmh(speed))) => format!("{speed:.2} km/h"),
-        Some(Reading::Stale) => "Speed stale".to_owned(),
-        _ => "—".to_owned(),
-    };
+    let (speed, speed_kmh, speed_valid, speed_stale) =
+        match snapshot.reading(VehicleSignal::Chassis(ChassisSignal::Speed)) {
+            Some(Reading::Current(VehicleValue::SpeedKmh(s))) => {
+                (format!("{s:.2} km/h"), s, true, false)
+            }
+            Some(Reading::Stale) => ("Speed stale".to_owned(), 0.0, false, true),
+            _ => ("—".to_owned(), 0.0, false, false),
+        };
 
     let door_val = match snapshot.reading(VehicleSignal::Security(SecuritySignal::DriverDoorAjar)) {
         Some(Reading::Current(VehicleValue::DriverDoorAjar(ajar))) => Some(ajar),
@@ -201,6 +235,9 @@ fn format_snapshot(snapshot: Option<State>) -> ClusterView {
         details,
         capabilities,
         speed,
+        speed_kmh,
+        speed_valid,
+        speed_stale,
         door,
         door_open,
         rpm,
@@ -282,6 +319,36 @@ fn follow_vehicle(path: &Path, bridge: Arc<ModelBridge>, trace: bool) {
     }
 }
 
+fn follow_widget_visibility(path: &Path, bridge: Arc<ModelBridge>) {
+    let mut current = false;
+    loop {
+        if let Ok(mut stream) = UnixStream::connect(path) {
+            let mut byte = [0u8; 1];
+            loop {
+                match stream.read_exact(&mut byte) {
+                    Ok(()) => {
+                        let active = byte[0] == b'1';
+                        if active != current {
+                            current = active;
+                            if !bridge.set_widget_active(active) {
+                                return;
+                            }
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+        if current {
+            current = false;
+            if !bridge.set_widget_active(false) {
+                return;
+            }
+        }
+        thread::sleep(RETRY_INTERVAL);
+    }
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let bridge = Arc::new(ModelBridge::new());
     let socket = env::var_os("STARSHIP_VEHICLE_LOCAL_SOCKET")
@@ -297,6 +364,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut view = format_snapshot(None);
         view.feed_status = "Vehicled socket unavailable".to_owned();
         bridge.update(&view);
+    }
+    if let Some(widget_state_socket) = env::var_os(WIDGET_STATE_SOCKET_ENV).map(PathBuf::from) {
+        let thread_bridge = Arc::clone(&bridge);
+        thread::spawn(move || follow_widget_visibility(&widget_state_socket, thread_bridge));
     }
     let code = bridge.run_qt();
     if code != 0 {

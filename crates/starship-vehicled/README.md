@@ -15,15 +15,18 @@ Set `STARSHIP_VEHICLE_LOCAL_GROUP_ONLY=1` to bind it with mode `0660`.
 In isolated launches, the service runs under its dedicated UID with GID `10006`
 for vehicle clients. The socket directory is owned by the daemon, and clients
 still need a grant for their own UID.
-Set `STARSHIP_VEHICLE_BOARD_SOCKET` on both roles to enable the board link, which
-binds with mode `0660`. The cluster listens on that path and infotainment
-connects. On one Linux host the paths can point to the same socket. On separate
-boards, an authenticated transport must connect the two Unix endpoints and
-present its dedicated service UID on each side. The peer UID checks apply to the
-local end of that transport. Keep the socket directories under the control of
-their service owners. On startup, stale Unix sockets left behind by an abrupt
+Set `STARSHIP_VEHICLE_BOARD_SOCKET` on both roles to enable the board link.
+Values may be either a Unix socket path (bound with mode `0660`) or a
+`tcp://host:port` endpoint (for example `tcp://10.42.0.1:9402`). The cluster
+listens on that endpoint and infotainment connects (with automatic reconnect
+and TCP keepalive enabled on TCP links). On one Linux host the Unix socket paths
+can point to the same socket, and stale Unix sockets left behind by an abrupt
 termination are automatically probed and removed if inactive; live sockets or
-non-socket paths cause startup to fail safely.
+non-socket paths cause startup to fail safely. On separate boards, either use a
+dedicated point-to-point network link directly with `tcp://...` or bridge two
+local Unix endpoints with an authenticated transport that presents its
+dedicated service UID on each side. Keep Unix socket directories under the
+control of their service owners.
 
 Set `STARSHIP_VEHICLE_POLICY` to a deployment-controlled JSON file. With no
 policy, access is denied. This example shows a cluster policy.

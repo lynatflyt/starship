@@ -16,20 +16,25 @@ use starship_protocol::widget_ipc::{
 };
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    ffi::CString,
+    ffi::{CString, OsStr},
     fs,
     io::{self, Seek, Write},
+    net::SocketAddr,
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
         unix::{fs::PermissionsExt, process::CommandExt},
     },
     path::{Path, PathBuf},
+    pin::Pin,
     process::{Child, Command, Stdio},
+    sync::Arc,
+    task::{Context as TaskContext, Poll},
     time::{Duration, Instant},
 };
 use tokio::{
-    io::{unix::AsyncFd, AsyncReadExt, AsyncWriteExt, Interest},
-    net::{UnixListener, UnixStream},
+    io::{unix::AsyncFd, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, Interest, ReadBuf},
+    net::{TcpListener, TcpStream, UnixListener, UnixStream},
+    sync::{watch, Mutex, OwnedMutexGuard},
 };
 
 use crate::identity;
@@ -37,11 +42,214 @@ use crate::identity;
 const MAX_BUNDLE_CACHE_BYTES: u64 = 32 * 1024 * 1024;
 const WIDGET_START_TIMEOUT: Duration = Duration::from_secs(10);
 const WIDGET_LEASE_TIMEOUT: Duration = Duration::from_secs(4);
+const IDLE_CLIENT_TIMEOUT: Duration = Duration::from_secs(10);
+const BIND_RETRY_WINDOW: Duration = Duration::from_secs(10);
+const SLOT_ACQUIRE_TIMEOUT: Duration = Duration::from_millis(300);
 const GPU_SAMPLE_INTERVAL: Duration = Duration::from_millis(250);
 const GPU_HIGH_UTIL_THRESHOLD: f64 = 0.75;
 const GPU_HIGH_UTIL_WINDOW: Duration = Duration::from_secs(3);
 const GPU_MAX_RESIDENT_BYTES: u64 = 128 * 1024 * 1024;
 const UPLOAD_CHUNK_BYTES: usize = 64 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BoardEndpoint {
+    Unix(PathBuf),
+    Tcp(SocketAddr),
+}
+
+impl BoardEndpoint {
+    pub fn parse(raw: &OsStr) -> Result<Self> {
+        if let Some(s) = raw.to_str() {
+            if let Some(addr) = s.strip_prefix("tcp://") {
+                let parsed: SocketAddr = addr
+                    .parse()
+                    .with_context(|| format!("invalid tcp widget board endpoint {s}"))?;
+                return Ok(Self::Tcp(parsed));
+            }
+        }
+        Ok(Self::Unix(PathBuf::from(raw)))
+    }
+}
+
+fn configure_tcp(stream: &TcpStream) {
+    let _ = stream.set_nodelay(true);
+    #[cfg(target_os = "linux")]
+    {
+        let fd = stream.as_raw_fd();
+        let one: libc::c_int = 1;
+        let idle: libc::c_int = 5;
+        let intvl: libc::c_int = 2;
+        let cnt: libc::c_int = 3;
+        unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_KEEPALIVE,
+                &one as *const _ as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+            libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_KEEPIDLE,
+                &idle as *const _ as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+            libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_KEEPINTVL,
+                &intvl as *const _ as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+            libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_KEEPCNT,
+                &cnt as *const _ as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+    }
+}
+
+enum BoardListener {
+    Unix(UnixListener),
+    Tcp(TcpListener),
+}
+
+enum BoardStream {
+    Unix(UnixStream),
+    Tcp(TcpStream),
+}
+
+enum BoardReadHalf {
+    Unix(tokio::net::unix::OwnedReadHalf),
+    Tcp(tokio::net::tcp::OwnedReadHalf),
+}
+
+enum BoardWriteHalf {
+    Unix(tokio::net::unix::OwnedWriteHalf),
+    Tcp(tokio::net::tcp::OwnedWriteHalf),
+}
+
+impl AsyncRead for BoardReadHalf {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Unix(inner) => Pin::new(inner).poll_read(cx, buf),
+            Self::Tcp(inner) => Pin::new(inner).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for BoardWriteHalf {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Unix(inner) => Pin::new(inner).poll_write(cx, buf),
+            Self::Tcp(inner) => Pin::new(inner).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Unix(inner) => Pin::new(inner).poll_flush(cx),
+            Self::Tcp(inner) => Pin::new(inner).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Unix(inner) => Pin::new(inner).poll_shutdown(cx),
+            Self::Tcp(inner) => Pin::new(inner).poll_shutdown(cx),
+        }
+    }
+}
+
+impl BoardStream {
+    fn into_split(self) -> (BoardReadHalf, BoardWriteHalf) {
+        match self {
+            Self::Unix(stream) => {
+                let (rd, wr) = stream.into_split();
+                (BoardReadHalf::Unix(rd), BoardWriteHalf::Unix(wr))
+            }
+            Self::Tcp(stream) => {
+                let (rd, wr) = stream.into_split();
+                (BoardReadHalf::Tcp(rd), BoardWriteHalf::Tcp(wr))
+            }
+        }
+    }
+}
+
+impl BoardListener {
+    async fn bind(endpoint: &BoardEndpoint, isolate: bool) -> Result<Self> {
+        match endpoint {
+            BoardEndpoint::Unix(path) => {
+                match fs::remove_file(path) {
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                    res => res.context("remove stale widget board socket")?,
+                }
+                let listener = UnixListener::bind(path).context("bind widget board socket")?;
+                if isolate {
+                    fs::set_permissions(path, fs::Permissions::from_mode(0o660))?;
+                } else {
+                    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+                }
+                Ok(Self::Unix(listener))
+            }
+            BoardEndpoint::Tcp(addr) => {
+                let deadline = Instant::now() + BIND_RETRY_WINDOW;
+                loop {
+                    match TcpListener::bind(*addr).await {
+                        Ok(listener) => return Ok(Self::Tcp(listener)),
+                        Err(err)
+                            if err.kind() == io::ErrorKind::AddrNotAvailable
+                                && Instant::now() < deadline =>
+                        {
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                        }
+                        Err(err) => {
+                            return Err(err)
+                                .with_context(|| format!("bind tcp widget board endpoint {addr}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    async fn accept(&self) -> io::Result<BoardStream> {
+        match self {
+            Self::Unix(listener) => {
+                let (stream, _) = listener.accept().await?;
+                Ok(BoardStream::Unix(stream))
+            }
+            Self::Tcp(listener) => {
+                let (stream, _) = listener.accept().await?;
+                configure_tcp(&stream);
+                Ok(BoardStream::Tcp(stream))
+            }
+        }
+    }
+}
+
+async fn connect_board_stream(endpoint: &BoardEndpoint) -> io::Result<BoardStream> {
+    match endpoint {
+        BoardEndpoint::Unix(path) => Ok(BoardStream::Unix(UnixStream::connect(path).await?)),
+        BoardEndpoint::Tcp(addr) => {
+            let stream = TcpStream::connect(addr).await?;
+            configure_tcp(&stream);
+            Ok(BoardStream::Tcp(stream))
+        }
+    }
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DrmFdStats {
@@ -355,6 +563,12 @@ fn spawn_sandboxed_widget(
         command
             .env("LIBGL_ALWAYS_SOFTWARE", "1")
             .env("QSG_RHI_BACKEND", "software");
+    } else {
+        for var in ["MESA_LOADER_DRIVER_OVERRIDE", "GALLIUM_DRIVER"] {
+            if let Some(val) = std::env::var_os(var) {
+                command.env(var, val);
+            }
+        }
     }
 
     if isolate {
@@ -411,27 +625,71 @@ fn spawn_sandboxed_widget(
     Ok(child)
 }
 
-async fn read_board_frame<R: AsyncReadExt + Unpin>(
-    reader: &mut R,
-) -> io::Result<Option<(BoardFrameKind, Vec<u8>)>> {
-    let mut len_buf = [0u8; 4];
-    match reader.read_exact(&mut len_buf).await {
-        Ok(_) => {}
-        Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(err) => return Err(err),
+#[derive(Default)]
+struct BoardFrameReader {
+    len_buf: [u8; 4],
+    len_pos: usize,
+    payload: Vec<u8>,
+    payload_pos: usize,
+}
+
+impl BoardFrameReader {
+    /// Cancel-safe frame reader for use inside `tokio::select!`.
+    async fn read_frame<R: AsyncReadExt + Unpin>(
+        &mut self,
+        reader: &mut R,
+    ) -> io::Result<Option<(BoardFrameKind, Vec<u8>)>> {
+        while self.len_pos < 4 {
+            let n = reader.read(&mut self.len_buf[self.len_pos..]).await?;
+            if n == 0 {
+                return if self.len_pos == 0 {
+                    Ok(None)
+                } else {
+                    Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "truncated board frame header",
+                    ))
+                };
+            }
+            self.len_pos += n;
+            if self.len_pos == 4 {
+                let total_len = u32::from_be_bytes(self.len_buf) as usize;
+                if total_len == 0 || total_len > MAX_DATA_PACKET_BYTES + 64 {
+                    self.reset();
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid board frame length",
+                    ));
+                }
+                self.payload = vec![0u8; total_len];
+                self.payload_pos = 0;
+            }
+        }
+
+        while self.payload_pos < self.payload.len() {
+            let n = reader.read(&mut self.payload[self.payload_pos..]).await?;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "truncated board frame payload",
+                ));
+            }
+            self.payload_pos += n;
+        }
+
+        let payload = std::mem::take(&mut self.payload);
+        self.reset();
+        let kind = BoardFrameKind::from_u8(payload[0]).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "unknown board frame kind")
+        })?;
+        Ok(Some((kind, payload[1..].to_vec())))
     }
-    let total_len = u32::from_be_bytes(len_buf) as usize;
-    if total_len == 0 || total_len > MAX_DATA_PACKET_BYTES + 64 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "invalid board frame length",
-        ));
+
+    fn reset(&mut self) {
+        self.len_pos = 0;
+        self.payload_pos = 0;
+        self.payload.clear();
     }
-    let mut payload = vec![0u8; total_len];
-    reader.read_exact(&mut payload).await?;
-    let kind = BoardFrameKind::from_u8(payload[0])
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "unknown board frame kind"))?;
-    Ok(Some((kind, payload[1..].to_vec())))
 }
 
 struct ActiveClusterWidget {
@@ -446,6 +704,7 @@ struct ActiveClusterWidget {
     chan_fd: AsyncFd<OwnedFd>,
     outbound_queue: WidgetDataQueue,
     gpu_watchdog: GpuWatchdog,
+    widget_view_tx: watch::Sender<bool>,
 }
 
 impl ActiveClusterWidget {
@@ -459,46 +718,128 @@ impl ActiveClusterWidget {
                 &[],
             );
         }
+        set_widget_view_active(&self.widget_view_tx, false);
     }
 }
 
-async fn send_board_control<T: serde::Serialize>(
-    writer: &mut tokio::net::unix::OwnedWriteHalf,
+impl Drop for ActiveClusterWidget {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if self.presented_sent {
+            set_widget_view_active(&self.widget_view_tx, false);
+        }
+    }
+}
+
+async fn send_board_control<W: AsyncWriteExt + Unpin, T: serde::Serialize>(
+    writer: &mut W,
     msg: &T,
 ) -> io::Result<()> {
     let encoded = encode_control(msg)?;
     let frame = encode_board_frame(BoardFrameKind::Control, &encoded[4..])?;
-    writer.write_all(&frame).await
+    tokio::time::timeout(Duration::from_secs(5), writer.write_all(&frame))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "board control write timed out"))?
+}
+
+fn release_slot(slot: &mut Option<OwnedMutexGuard<()>>) {
+    drop(slot.take());
+}
+
+pub fn bind_cluster_widget_state_socket(path: &Path, isolate: bool) -> Result<UnixListener> {
+    match fs::remove_file(path) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        res => res.context("remove stale cluster widget state socket")?,
+    }
+    let listener = UnixListener::bind(path).context("bind cluster widget state socket")?;
+    if isolate {
+        identity::restrict_socket(path, Some(identity::CLUSTER_UI))?;
+    } else {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(listener)
+}
+
+fn set_widget_view_active(tx: &watch::Sender<bool>, active: bool) {
+    tx.send_if_modified(|current| {
+        if *current == active {
+            false
+        } else {
+            *current = active;
+            true
+        }
+    });
+}
+
+async fn serve_cluster_widget_state(listener: UnixListener, rx: watch::Receiver<bool>) {
+    while let Ok((mut stream, _)) = listener.accept().await {
+        let mut sub_rx = rx.clone();
+        tokio::spawn(async move {
+            let initial = *sub_rx.borrow_and_update();
+            let byte = if initial { b'1' } else { b'0' };
+            if stream.write_all(&[byte]).await.is_err() {
+                return;
+            }
+            while sub_rx.changed().await.is_ok() {
+                let active = *sub_rx.borrow_and_update();
+                let byte = if active { b'1' } else { b'0' };
+                if stream.write_all(&[byte]).await.is_err() {
+                    break;
+                }
+            }
+        });
+    }
 }
 
 pub async fn run_cluster_widget_supervisor(
     display_runtime: PathBuf,
-    board_socket_path: PathBuf,
+    board_endpoint: BoardEndpoint,
+    state_listener: Option<UnixListener>,
     isolate: bool,
     headless: bool,
 ) -> Result<()> {
-    match fs::remove_file(&board_socket_path) {
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        res => res.context("remove stale widget board socket")?,
-    }
-    let listener = UnixListener::bind(&board_socket_path).context("bind widget board socket")?;
-    if isolate {
-        fs::set_permissions(&board_socket_path, fs::Permissions::from_mode(0o660))?;
-    } else {
-        fs::set_permissions(&board_socket_path, fs::Permissions::from_mode(0o600))?;
-    }
-
+    let listener = BoardListener::bind(&board_endpoint, isolate).await?;
     let ctl_path = display_runtime.join(WIDGET_CTL_SOCKET);
-    let mut cache = BundleCache::default();
+    let cache = Arc::new(Mutex::new(BundleCache::default()));
+    let active_slot = Arc::new(Mutex::new(()));
+    let (widget_view_tx, widget_view_rx) = watch::channel(false);
+
+    struct StateTaskGuard(Option<tokio::task::JoinHandle<()>>);
+    impl Drop for StateTaskGuard {
+        fn drop(&mut self) {
+            if let Some(handle) = self.0.take() {
+                handle.abort();
+            }
+        }
+    }
+    let _state_task = StateTaskGuard(
+        state_listener.map(|state_listener| {
+            tokio::spawn(serve_cluster_widget_state(state_listener, widget_view_rx))
+        }),
+    );
 
     loop {
-        let (board_stream, _) = listener.accept().await?;
-        if let Err(err) =
-            handle_cluster_board_client(board_stream, &ctl_path, &mut cache, isolate, headless)
-                .await
-        {
-            eprintln!("Cluster widget board session ended: {err:#}");
-        }
+        let board_stream = listener.accept().await?;
+        let ctl_path = ctl_path.clone();
+        let cache = Arc::clone(&cache);
+        let active_slot = Arc::clone(&active_slot);
+        let widget_view_tx = widget_view_tx.clone();
+        tokio::spawn(async move {
+            if let Err(err) = handle_cluster_board_client(
+                board_stream,
+                &ctl_path,
+                &cache,
+                &active_slot,
+                &widget_view_tx,
+                isolate,
+                headless,
+            )
+            .await
+            {
+                eprintln!("Cluster widget board session ended: {err:#}");
+            }
+        });
     }
 }
 
@@ -517,17 +858,22 @@ async fn connect_widget_ctl(ctl_path: &Path) -> Option<std::os::unix::net::UnixS
 }
 
 async fn handle_cluster_board_client(
-    board_stream: UnixStream,
+    board_stream: BoardStream,
     ctl_path: &Path,
-    cache: &mut BundleCache,
+    cache: &Arc<Mutex<BundleCache>>,
+    active_slot: &Arc<Mutex<()>>,
+    widget_view_tx: &watch::Sender<bool>,
     isolate: bool,
     headless: bool,
 ) -> Result<()> {
     let (mut board_rd, mut board_wr) = board_stream.into_split();
-    let mut ctl_std = connect_widget_ctl(ctl_path).await;
+    let mut board_reader = BoardFrameReader::default();
+    let mut ctl_std = None;
 
     let mut staged: Option<StagedUpload> = None;
     let mut active: Option<ActiveClusterWidget> = None;
+    let mut slot_guard: Option<OwnedMutexGuard<()>> = None;
+    let mut idle_since = Instant::now();
     let mut tick = tokio::time::interval(GPU_SAMPLE_INTERVAL);
 
     loop {
@@ -574,6 +920,7 @@ async fn handle_cluster_board_client(
                                                 widget.compositor_pid = Some(pid);
                                                 if widget.guest_ready && !widget.presented_sent {
                                                     widget.presented_sent = true;
+                                                    set_widget_view_active(&widget.widget_view_tx, true);
                                                     let _ = send_board_control(&mut board_wr, &BoardControlEvent::Presented { session_id: widget.session_id }).await;
                                                 }
                                             }
@@ -581,6 +928,8 @@ async fn handle_cluster_board_client(
                                                 let sid = widget.session_id;
                                                 widget.kill_and_cleanup(&mut ctl_std);
                                                 active = None;
+                                                release_slot(&mut slot_guard);
+                                                idle_since = Instant::now();
                                                 let _ = send_board_control(&mut board_wr, &BoardControlEvent::NotPresented { session_id: sid, reason: DropReason::Crashed }).await;
                                                 break;
                                             }
@@ -589,7 +938,9 @@ async fn handle_cluster_board_client(
                                                 let sha = widget.bundle_sha256;
                                                 widget.kill_and_cleanup(&mut ctl_std);
                                                 active = None;
-                                                cache.quarantine(sha);
+                                                release_slot(&mut slot_guard);
+                                                idle_since = Instant::now();
+                                                cache.lock().await.quarantine(sha);
                                                 let _ = send_board_control(&mut board_wr, &BoardControlEvent::NotPresented { session_id: sid, reason: DropReason::GpuBudgetExceeded }).await;
                                                 break;
                                             }
@@ -597,6 +948,8 @@ async fn handle_cluster_board_client(
                                                 let sid = widget.session_id;
                                                 widget.kill_and_cleanup(&mut ctl_std);
                                                 active = None;
+                                                release_slot(&mut slot_guard);
+                                                idle_since = Instant::now();
                                                 let _ = send_board_control(&mut board_wr, &BoardControlEvent::NotPresented { session_id: sid, reason: DropReason::Crashed }).await;
                                                 break;
                                             }
@@ -624,7 +977,7 @@ async fn handle_cluster_board_client(
                     } else if widget.presented_sent && now.duration_since(widget.last_lease_activity) >= WIDGET_LEASE_TIMEOUT {
                         drop_reason = Some(DropReason::LeaseExpired);
                     } else if let Some(reason) = widget.gpu_watchdog.poll_pid(widget.child.id(), now) {
-                        cache.quarantine(widget.bundle_sha256);
+                        cache.lock().await.quarantine(widget.bundle_sha256);
                         drop_reason = Some(reason);
                     }
 
@@ -632,7 +985,14 @@ async fn handle_cluster_board_client(
                         let sid = widget.session_id;
                         widget.kill_and_cleanup(&mut ctl_std);
                         active = None;
+                        release_slot(&mut slot_guard);
+                        idle_since = Instant::now();
                         let _ = send_board_control(&mut board_wr, &BoardControlEvent::NotPresented { session_id: sid, reason }).await;
+                    }
+                } else if staged.is_none() {
+                    release_slot(&mut slot_guard);
+                    if idle_since.elapsed() >= IDLE_CLIENT_TIMEOUT {
+                        return Ok(());
                     }
                 }
             }
@@ -680,6 +1040,7 @@ async fn handle_cluster_board_client(
                                         widget.guest_ready = true;
                                         if widget.compositor_pid.is_some() && !widget.presented_sent {
                                             widget.presented_sent = true;
+                                            set_widget_view_active(&widget.widget_view_tx, true);
                                             let _ = send_board_control(&mut board_wr, &BoardControlEvent::Presented { session_id: widget.session_id }).await;
                                         }
                                     }
@@ -696,19 +1057,23 @@ async fn handle_cluster_board_client(
                         if let Some(mut widget) = active.take() {
                             let sid = widget.session_id;
                             widget.kill_and_cleanup(&mut ctl_std);
+                            release_slot(&mut slot_guard);
+                            idle_since = Instant::now();
                             let _ = send_board_control(&mut board_wr, &BoardControlEvent::NotPresented { session_id: sid, reason: DropReason::Crashed }).await;
                         }
                     }
                     GuestRecv::WouldBlock | GuestRecv::Ignore => {}
                 }
             }
-            frame = read_board_frame(&mut board_rd) => {
+            frame = board_reader.read_frame(&mut board_rd) => {
                 let Some((kind, payload)) = frame? else {
                     if let Some(mut widget) = active.take() {
                         widget.kill_and_cleanup(&mut ctl_std);
                     }
+                    release_slot(&mut slot_guard);
                     return Ok(());
                 };
+                idle_since = Instant::now();
                 match kind {
                     BoardFrameKind::Control => {
                         let req: BoardControlRequest = decode_control(&payload)?;
@@ -724,22 +1089,46 @@ async fn handle_cluster_board_client(
                                     send_board_control(&mut board_wr, &BoardControlEvent::Denied { session_id, reason: DenyReason::AlreadyActive }).await?;
                                     continue;
                                 }
+                                let Ok(guard) = tokio::time::timeout(
+                                    SLOT_ACQUIRE_TIMEOUT,
+                                    Arc::clone(active_slot).lock_owned(),
+                                )
+                                .await else {
+                                    send_board_control(&mut board_wr, &BoardControlEvent::Denied { session_id, reason: DenyReason::AlreadyActive }).await?;
+                                    continue;
+                                };
+                                slot_guard = Some(guard);
+
                                 if bundle_size == 0 || bundle_size > MAX_BUNDLE_BYTES {
+                                    release_slot(&mut slot_guard);
                                     send_board_control(&mut board_wr, &BoardControlEvent::Denied { session_id, reason: DenyReason::InvalidBundle }).await?;
                                     continue;
                                 }
-                                if cache.is_quarantined(&bundle_sha256) {
+                                if cache.lock().await.is_quarantined(&bundle_sha256) {
+                                    release_slot(&mut slot_guard);
                                     send_board_control(&mut board_wr, &BoardControlEvent::Denied { session_id, reason: DenyReason::QuarantineBlocked }).await?;
                                     continue;
                                 }
-                                if let Some(memfd) = cache.get(&bundle_sha256) {
+                                let cached_hit = {
+                                    let cache_guard = cache.lock().await;
+                                    cache_guard.get(&bundle_sha256).is_some()
+                                };
+                                if cached_hit {
                                     send_board_control(&mut board_wr, &BoardControlEvent::Approved { session_id, upload_needed: false }).await?;
                                     if ctl_std.is_none() {
                                         ctl_std = connect_widget_ctl(ctl_path).await;
                                     }
-                                    match launch_widget_session(session_id, bundle_sha256, memfd, &mut ctl_std, isolate, headless) {
+                                    let launch_res = {
+                                        let cache_guard = cache.lock().await;
+                                        match cache_guard.get(&bundle_sha256) {
+                                            Some(memfd) => launch_widget_session(session_id, bundle_sha256, memfd, &mut ctl_std, widget_view_tx.clone(), isolate, headless),
+                                            None => Err(anyhow::anyhow!("bundle evicted before launch")),
+                                        }
+                                    };
+                                    match launch_res {
                                         Ok(w) => active = Some(w),
                                         Err(_) => {
+                                            release_slot(&mut slot_guard);
                                             send_board_control(&mut board_wr, &BoardControlEvent::NotPresented { session_id, reason: DropReason::SystemClosed }).await?;
                                         }
                                     }
@@ -750,6 +1139,7 @@ async fn handle_cluster_board_client(
                                             send_board_control(&mut board_wr, &BoardControlEvent::Approved { session_id, upload_needed: true }).await?;
                                         }
                                         Err(err) => {
+                                            release_slot(&mut slot_guard);
                                             send_board_control(&mut board_wr, &BoardControlEvent::UploadFailed { session_id, reason: err.to_string() }).await?;
                                         }
                                     }
@@ -762,10 +1152,13 @@ async fn handle_cluster_board_client(
                                 if let Some(mut widget) = active.take() {
                                     if widget.session_id == session_id {
                                         widget.kill_and_cleanup(&mut ctl_std);
-                                        send_board_control(&mut board_wr, &BoardControlEvent::NotPresented { session_id, reason: DropReason::SystemClosed }).await?;
+                                        release_slot(&mut slot_guard);
+                                        let _ = send_board_control(&mut board_wr, &BoardControlEvent::NotPresented { session_id, reason: DropReason::SystemClosed }).await;
                                     } else {
                                         active = Some(widget);
                                     }
+                                } else if staged.is_none() {
+                                    release_slot(&mut slot_guard);
                                 }
                             }
                         }
@@ -778,6 +1171,7 @@ async fn handle_cluster_board_client(
                                 continue;
                             }
                             if let Err(reason) = up.write_chunk(offset, data) {
+                                release_slot(&mut slot_guard);
                                 send_board_control(&mut board_wr, &BoardControlEvent::UploadFailed { session_id, reason }).await?;
                                 continue;
                             }
@@ -785,21 +1179,28 @@ async fn handle_cluster_board_client(
                                 match up.finalize() {
                                     Ok(bundle) => {
                                         let sha = bundle.sha256;
-                                        cache.insert(bundle);
+                                        cache.lock().await.insert(bundle);
                                         send_board_control(&mut board_wr, &BoardControlEvent::UploadComplete { session_id }).await?;
                                         if ctl_std.is_none() {
                                             ctl_std = connect_widget_ctl(ctl_path).await;
                                         }
-                                        if let Some(memfd) = cache.get(&sha) {
-                                            match launch_widget_session(session_id, sha, memfd, &mut ctl_std, isolate, headless) {
-                                                Ok(w) => active = Some(w),
-                                                Err(_) => {
-                                                    send_board_control(&mut board_wr, &BoardControlEvent::NotPresented { session_id, reason: DropReason::SystemClosed }).await?;
-                                                }
+                                        let launch_res = {
+                                            let cache_guard = cache.lock().await;
+                                            match cache_guard.get(&sha) {
+                                                Some(memfd) => launch_widget_session(session_id, sha, memfd, &mut ctl_std, widget_view_tx.clone(), isolate, headless),
+                                                None => Err(anyhow::anyhow!("bundle missing after upload")),
+                                            }
+                                        };
+                                        match launch_res {
+                                            Ok(w) => active = Some(w),
+                                            Err(_) => {
+                                                release_slot(&mut slot_guard);
+                                                send_board_control(&mut board_wr, &BoardControlEvent::NotPresented { session_id, reason: DropReason::SystemClosed }).await?;
                                             }
                                         }
                                     }
                                     Err(reason) => {
+                                        release_slot(&mut slot_guard);
                                         send_board_control(&mut board_wr, &BoardControlEvent::UploadFailed { session_id, reason }).await?;
                                     }
                                 }
@@ -830,6 +1231,7 @@ fn launch_widget_session(
     bundle_sha256: Sha256Digest,
     memfd: &OwnedFd,
     ctl_std: &mut Option<std::os::unix::net::UnixStream>,
+    widget_view_tx: watch::Sender<bool>,
     isolate: bool,
     headless: bool,
 ) -> Result<ActiveClusterWidget> {
@@ -861,13 +1263,14 @@ fn launch_widget_session(
         chan_fd: AsyncFd::with_interest(broker_chan_fd, Interest::READABLE | Interest::WRITABLE)?,
         outbound_queue: WidgetDataQueue::default(),
         gpu_watchdog: GpuWatchdog::default(),
+        widget_view_tx,
     })
 }
 
-/// Infotainment-side Userland Widget Host (`widget-host.sock` <-> `widget-board.sock`).
+/// Infotainment-side Userland Widget Host (`widget-host.sock` <-> cluster board endpoint).
 pub async fn run_infotainment_widget_host(
     host_socket_path: PathBuf,
-    board_socket_path: Option<PathBuf>,
+    board_endpoint: Option<BoardEndpoint>,
     isolate: bool,
 ) -> Result<()> {
     match fs::remove_file(&host_socket_path) {
@@ -886,9 +1289,9 @@ pub async fn run_infotainment_widget_host(
         let (app_stream, _) = listener.accept().await?;
         let sid = next_session_id;
         next_session_id += 1;
-        let board_path = board_socket_path.clone();
+        let board_ep = board_endpoint.clone();
         tokio::spawn(async move {
-            if let Err(err) = handle_infotainment_app(app_stream, board_path, sid).await {
+            if let Err(err) = handle_infotainment_app(app_stream, board_ep, sid).await {
                 eprintln!("Infotainment widget session {sid} ended: {err:#}");
             }
         });
@@ -909,50 +1312,72 @@ async fn write_host_event(stream: &UnixStream, event: &HostEvent, fds: &[RawFd])
     }
 }
 
-async fn read_host_request(stream: &UnixStream) -> io::Result<Option<HostRequest>> {
-    let mut len_buf = [0u8; 4];
-    let mut read_pos = 0usize;
-    while read_pos < 4 {
-        stream.readable().await?;
-        match stream.try_read(&mut len_buf[read_pos..]) {
-            Ok(0) if read_pos == 0 => return Ok(None),
-            Ok(0) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "truncated host request header",
-                ))
+#[derive(Default)]
+struct HostRequestReader {
+    len_buf: [u8; 4],
+    len_pos: usize,
+    payload: Vec<u8>,
+    payload_pos: usize,
+}
+
+impl HostRequestReader {
+    /// Cancel-safe request reader for `UnixStream` inside `tokio::select!`.
+    async fn read_request(&mut self, stream: &UnixStream) -> io::Result<Option<HostRequest>> {
+        while self.len_pos < 4 {
+            stream.readable().await?;
+            match stream.try_read(&mut self.len_buf[self.len_pos..]) {
+                Ok(0) => {
+                    return if self.len_pos == 0 {
+                        Ok(None)
+                    } else {
+                        Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "truncated host request header",
+                        ))
+                    };
+                }
+                Ok(n) => {
+                    self.len_pos += n;
+                    if self.len_pos == 4 {
+                        let len = checked_control_length(u32::from_be_bytes(self.len_buf))?;
+                        self.payload = vec![0u8; len];
+                        self.payload_pos = 0;
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(err) => return Err(err),
             }
-            Ok(n) => read_pos += n,
-            Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
-            Err(err) => return Err(err),
         }
-    }
-    let len = checked_control_length(u32::from_be_bytes(len_buf))?;
-    let mut payload = vec![0u8; len];
-    let mut pos = 0usize;
-    while pos < len {
-        stream.readable().await?;
-        match stream.try_read(&mut payload[pos..]) {
-            Ok(0) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "truncated host request body",
-                ))
+
+        while self.payload_pos < self.payload.len() {
+            stream.readable().await?;
+            match stream.try_read(&mut self.payload[self.payload_pos..]) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "truncated host request body",
+                    ));
+                }
+                Ok(n) => self.payload_pos += n,
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(err) => return Err(err),
             }
-            Ok(n) => pos += n,
-            Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
-            Err(err) => return Err(err),
         }
+
+        let payload = std::mem::take(&mut self.payload);
+        self.len_pos = 0;
+        self.payload_pos = 0;
+        decode_control(&payload).map(Some)
     }
-    decode_control(&payload).map(Some)
 }
 
 async fn handle_infotainment_app(
     app_stream: UnixStream,
-    board_path: Option<PathBuf>,
+    board_endpoint: Option<BoardEndpoint>,
     session_id: u64,
 ) -> Result<()> {
-    let Some(req) = read_host_request(&app_stream).await? else {
+    let mut app_reader = HostRequestReader::default();
+    let Some(req) = app_reader.read_request(&app_stream).await? else {
         return Ok(());
     };
     let HostRequest::OpenSession {
@@ -973,7 +1398,7 @@ async fn handle_infotainment_app(
         return Ok(());
     };
 
-    let Some(board_path) = board_path else {
+    let Some(board_ep) = board_endpoint else {
         write_host_event(
             &app_stream,
             &HostEvent::Denied {
@@ -985,40 +1410,49 @@ async fn handle_infotainment_app(
         return Ok(());
     };
 
-    let Ok(board_stream) = UnixStream::connect(&board_path).await else {
-        write_host_event(
+    let Ok(Ok(board_stream)) =
+        tokio::time::timeout(Duration::from_secs(5), connect_board_stream(&board_ep)).await
+    else {
+        let _ = write_host_event(
             &app_stream,
             &HostEvent::Denied {
                 reason: DenyReason::ClusterUnavailable,
             },
             &[],
         )
-        .await?;
+        .await;
         return Ok(());
     };
     let (mut board_rd, mut board_wr) = board_stream.into_split();
+    let mut board_reader = BoardFrameReader::default();
 
-    send_board_control(
-        &mut board_wr,
-        &BoardControlRequest::OpenWidget {
-            session_id,
-            widget_id,
-            bundle_sha256,
-            bundle_size,
-            arch,
-        },
-    )
-    .await?;
-
-    let Some((kind, payload)) = read_board_frame(&mut board_rd).await? else {
-        write_host_event(
+    let open_reply = tokio::time::timeout(Duration::from_secs(5), async {
+        send_board_control(
+            &mut board_wr,
+            &BoardControlRequest::OpenWidget {
+                session_id,
+                widget_id,
+                bundle_sha256,
+                bundle_size,
+                arch,
+            },
+        )
+        .await?;
+        board_reader
+            .read_frame(&mut board_rd)
+            .await
+            .map_err(anyhow::Error::from)
+    })
+    .await;
+    let Ok(Ok(Some((kind, payload)))) = open_reply else {
+        let _ = write_host_event(
             &app_stream,
             &HostEvent::Denied {
                 reason: DenyReason::ClusterUnavailable,
             },
             &[],
         )
-        .await?;
+        .await;
         return Ok(());
     };
     if kind != BoardFrameKind::Control {
@@ -1162,7 +1596,7 @@ async fn handle_infotainment_app(
                     }
                 }
             }
-            req_res = read_host_request(&app_stream) => {
+            req_res = app_reader.read_request(&app_stream) => {
                 match req_res? {
                     None | Some(HostRequest::CloseSession { .. }) => {
                         let _ = send_board_control(&mut board_wr, &BoardControlRequest::CloseWidget { session_id }).await;
@@ -1171,7 +1605,7 @@ async fn handle_infotainment_app(
                     Some(HostRequest::OpenSession { .. }) => {}
                 }
             }
-            board_res = read_board_frame(&mut board_rd) => {
+            board_res = board_reader.read_frame(&mut board_rd) => {
                 let Some((kind, payload)) = board_res? else {
                     drop(host_data_async.take());
                     let _ = write_host_event(&app_stream, &HostEvent::NotPresented { session_id, reason: DropReason::SystemClosed }, &[]).await;
@@ -1226,6 +1660,9 @@ async fn handle_infotainment_app(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use starship_common::widget_ctl::recv_with_fds;
+    use starship_protocol::widget_ipc::{DATA_FLAG_LATEST_WINS, WIDGET_BOARD_SOCKET};
+    use std::ffi::OsString;
     use std::io::Read;
 
     #[test]
@@ -1245,6 +1682,19 @@ drm-resident-memory:\t24576 KiB
 
         let non_drm = "pos:\t0\nflags:\t02000000\n";
         assert!(parse_drm_fdinfo(non_drm).is_none());
+    }
+
+    #[test]
+    fn parses_tcp_and_unix_board_endpoints() {
+        assert_eq!(
+            BoardEndpoint::parse(&OsString::from("tcp://10.42.0.1:9401")).unwrap(),
+            BoardEndpoint::Tcp("10.42.0.1:9401".parse().unwrap())
+        );
+        assert_eq!(
+            BoardEndpoint::parse(&OsString::from("/run/starship/widget-board.sock")).unwrap(),
+            BoardEndpoint::Unix(PathBuf::from("/run/starship/widget-board.sock"))
+        );
+        assert!(BoardEndpoint::parse(&OsString::from("tcp://bad")).is_err());
     }
 
     #[test]
@@ -1291,13 +1741,7 @@ drm-resident-memory:\t24576 KiB
         assert!(cache.get(&real_sha).is_none());
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn end_to_end_widget_session_uploads_runs_and_caches() {
-        use starship_common::widget_ctl::recv_with_fds;
-        use starship_protocol::widget_ipc::{
-            DATA_FLAG_LATEST_WINS, WIDGET_BOARD_SOCKET,
-        };
-
+    async fn run_widget_end_to_end_scenario(use_tcp: bool) {
         let tmp = tempfile::tempdir().unwrap();
         let src_path = tmp.path().join("mock_widget.c");
         let bin_path = tmp.path().join("mock_widget");
@@ -1342,7 +1786,12 @@ int main(void) {
         .unwrap();
 
         let cc = Command::new("cc")
-            .args([src_path.to_str().unwrap(), "-O2", "-o", bin_path.to_str().unwrap()])
+            .args([
+                src_path.to_str().unwrap(),
+                "-O2",
+                "-o",
+                bin_path.to_str().unwrap(),
+            ])
             .status()
             .unwrap();
         assert!(cc.success(), "cc must compile mock_widget");
@@ -1356,7 +1805,6 @@ int main(void) {
         let ctl_listener = std::os::unix::net::UnixListener::bind(&ctl_sock_path).unwrap();
         ctl_listener.set_nonblocking(true).unwrap();
 
-        // Mock compositor thread that accepts widget-ctl.sock, reads AttachWidget, and sends Presented
         let (comp_stop_tx, mut comp_stop_rx) = tokio::sync::oneshot::channel::<()>();
         let comp_task = tokio::spawn(async move {
             let mut stream: Option<std::os::unix::net::UnixStream> = None;
@@ -1374,7 +1822,9 @@ int main(void) {
                 if let Some(s) = stream.as_mut() {
                     let mut buf = [0u8; 8];
                     match recv_with_fds(s.as_raw_fd(), &mut buf) {
-                        Ok((0, _)) => { stream = None; }
+                        Ok((0, _)) => {
+                            stream = None;
+                        }
                         Ok((n, mut fds)) => {
                             for &op in &buf[..n] {
                                 if op == CompositorCtlCmd::AttachWidget as u8 {
@@ -1387,7 +1837,9 @@ int main(void) {
                             }
                         }
                         Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
-                        Err(_) => { stream = None; }
+                        Err(_) => {
+                            stream = None;
+                        }
                     }
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1395,18 +1847,32 @@ int main(void) {
             drop(held_wl_fd);
         });
 
-        let board_sock = tmp.path().join(WIDGET_BOARD_SOCKET);
+        let board_ep = if use_tcp {
+            let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            BoardEndpoint::Tcp(probe.local_addr().unwrap())
+        } else {
+            BoardEndpoint::Unix(tmp.path().join(WIDGET_BOARD_SOCKET))
+        };
         let host_sock = tmp.path().join("widget-host.sock");
+        let state_sock = tmp.path().join("cluster-widget-state.sock");
+        let state_listener = bind_cluster_widget_state_socket(&state_sock, false).unwrap();
 
         let sup_task = tokio::spawn(run_cluster_widget_supervisor(
             display_dir,
-            board_sock.clone(),
+            board_ep.clone(),
+            Some(state_listener),
             false,
             false,
         ));
+
+        let mut state_sub = std::os::unix::net::UnixStream::connect(&state_sock).unwrap();
+        state_sub.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut initial_flag = [0u8; 1];
+        state_sub.read_exact(&mut initial_flag).unwrap();
+        assert_eq!(initial_flag[0], b'0');
         let host_task = tokio::spawn(run_infotainment_widget_host(
             host_sock.clone(),
-            Some(board_sock),
+            Some(board_ep.clone()),
             false,
         ));
 
@@ -1415,6 +1881,16 @@ int main(void) {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        if use_tcp {
+            if let BoardEndpoint::Tcp(addr) = board_ep {
+                for _ in 0..50 {
+                    if std::net::TcpStream::connect(addr).is_ok() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
         }
 
         // Session 1: cache miss -> upload -> Loaded -> Asset + NavData -> Ready -> Presented
@@ -1460,7 +1936,14 @@ int main(void) {
 
             // Wait for Loaded from guest on data_fd
             let mut pkt_buf = [0u8; 4096];
-            let n = unsafe { libc::recv(data_fd.as_raw_fd(), pkt_buf.as_mut_ptr() as *mut _, pkt_buf.len(), 0) };
+            let n = unsafe {
+                libc::recv(
+                    data_fd.as_raw_fd(),
+                    pkt_buf.as_mut_ptr() as *mut _,
+                    pkt_buf.len(),
+                    0,
+                )
+            };
             assert!(n > 8);
             let loaded_pkt = DataPacket::decode(&pkt_buf[..n as usize]).unwrap();
             assert_eq!(loaded_pkt.channel, DataChannel::Control);
@@ -1483,12 +1966,29 @@ int main(void) {
             .encode()
             .unwrap();
             unsafe {
-                libc::send(data_fd.as_raw_fd(), asset_wire.as_ptr() as *const _, asset_wire.len(), 0);
-                libc::send(data_fd.as_raw_fd(), nav_wire.as_ptr() as *const _, nav_wire.len(), 0);
+                libc::send(
+                    data_fd.as_raw_fd(),
+                    asset_wire.as_ptr() as *const _,
+                    asset_wire.len(),
+                    0,
+                );
+                libc::send(
+                    data_fd.as_raw_fd(),
+                    nav_wire.as_ptr() as *const _,
+                    nav_wire.len(),
+                    0,
+                );
             }
 
             // Receive Ready relayed from guest, and Presented from system
-            let n = unsafe { libc::recv(data_fd.as_raw_fd(), pkt_buf.as_mut_ptr() as *mut _, pkt_buf.len(), 0) };
+            let n = unsafe {
+                libc::recv(
+                    data_fd.as_raw_fd(),
+                    pkt_buf.as_mut_ptr() as *mut _,
+                    pkt_buf.len(),
+                    0,
+                )
+            };
             assert!(n > 8);
             let ready_pkt = DataPacket::decode(&pkt_buf[..n as usize]).unwrap();
             assert_eq!(
@@ -1499,8 +1999,16 @@ int main(void) {
             let (ev3, _) = recv_host_ev(&app);
             assert_eq!(ev3, HostEvent::Presented { session_id: 1 });
 
+            let mut shown_flag = [0u8; 1];
+            state_sub.read_exact(&mut shown_flag).unwrap();
+            assert_eq!(shown_flag[0], b'1');
+
             let close_req = encode_control(&HostRequest::CloseSession { session_id: 1 }).unwrap();
             (&app).write_all(&close_req).unwrap();
+
+            let mut hidden_flag = [0u8; 1];
+            state_sub.read_exact(&mut hidden_flag).unwrap();
+            assert_eq!(hidden_flag[0], b'0');
         }
 
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1538,5 +2046,67 @@ int main(void) {
         let _ = comp_task.await;
         sup_task.abort();
         host_task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn end_to_end_widget_session_uploads_runs_and_caches() {
+        run_widget_end_to_end_scenario(false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn end_to_end_widget_session_over_tcp() {
+        run_widget_end_to_end_scenario(true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn board_frame_reader_is_cancel_safe_under_select() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let writer = tokio::spawn(async move {
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            let mut payload = Vec::with_capacity(64 * 1024 + 17);
+            payload.extend_from_slice(&encode_binary_chunk(7, 0, true, &vec![0x5a; 64 * 1024]));
+            let frame = encode_board_frame(BoardFrameKind::BinaryChunk, &payload).unwrap();
+
+            // Drip-feed header and body across fragmented TCP writes so select! cancels repeatedly.
+            client.write_all(&frame[..2]).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            client.write_all(&frame[2..4]).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            for chunk in frame[4..].chunks(1024) {
+                client.write_all(chunk).await.unwrap();
+                tokio::time::sleep(Duration::from_micros(200)).await;
+            }
+            client.shutdown().await.unwrap();
+        });
+
+        let (mut server, _) = listener.accept().await.unwrap();
+        let mut reader = BoardFrameReader::default();
+        let mut tick = tokio::time::interval(Duration::from_millis(1));
+        let mut cancellations = 0usize;
+
+        let got = loop {
+            tokio::select! {
+                _ = tick.tick() => {
+                    cancellations += 1;
+                }
+                res = reader.read_frame(&mut server) => {
+                    break res.unwrap();
+                }
+            }
+        };
+
+        let (kind, payload) = got.expect("frame must arrive intact");
+        assert_eq!(kind, BoardFrameKind::BinaryChunk);
+        let (sid, offset, eof, data) = decode_binary_chunk(&payload).unwrap();
+        assert_eq!(sid, 7);
+        assert_eq!(offset, 0);
+        assert!(eof);
+        assert_eq!(data.len(), 64 * 1024);
+        assert!(data.iter().all(|&b| b == 0x5a));
+        assert!(cancellations > 0);
+        assert!(reader.read_frame(&mut server).await.unwrap().is_none());
+        writer.await.unwrap();
     }
 }
