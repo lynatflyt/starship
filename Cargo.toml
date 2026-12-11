@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/iphone-sim",
     "crates/protostar-types",
     "crates/protostar-bench",
     "crates/starship-api-examples",
@@ -10,13 +11,14 @@ members = [
     "crates/starship-shell",
     "crates/starshipd",
     "crates/starship-placeholder",
+    "crates/starship-phoned",
     "crates/starship-vehicled",
 ]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.82"
+rust-version = "1.85"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]

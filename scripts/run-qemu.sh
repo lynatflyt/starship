@@ -81,9 +81,11 @@ case "${TARGET}" in
         MON_SOCK="${STARSHIP_QEMU_MON_SOCK:-${PROFILE_DIR}/qemu-mon.sock}"
         VM_NAME="Starship Infotainment"
         BOARD_NET_ARGS=(
-            -device virtio-net-pci,netdev=net0,mac=52:54:00:42:00:12
+            -device virtio-net-pci,id=mgmt0,netdev=net0,mac=52:54:00:42:00:12
             -netdev "dgram,id=board0,local.type=inet,local.host=127.0.0.1,local.port=${INFOTAINMENT_BOARD_PORT},remote.type=inet,remote.host=127.0.0.1,remote.port=${CLUSTER_BOARD_PORT}"
             -device virtio-net-pci,netdev=board0,mac=52:54:00:42:00:02
+            -netdev "user,id=wan0,net=10.0.3.0/24,dhcpstart=10.0.3.15"
+            -device virtio-net-pci,id=iphone_wan,netdev=wan0,mac=52:54:00:42:00:22
         )
         ;;
     *)

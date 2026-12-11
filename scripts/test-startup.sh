@@ -140,8 +140,8 @@ infotainment_pid=$!
 
 wait_for_file "$scratch/cluster/ready"
 wait_for_file "$scratch/infotainment/ready"
-cluster_run=$(find "$scratch/cluster" -type d -name 'starship-*')
-infotainment_run=$(find "$scratch/infotainment" -type d -name 'starship-*')
+cluster_run=$(find "$scratch/cluster" -mindepth 1 -maxdepth 1 -type d -name 'starship-*')
+infotainment_run=$(find "$scratch/infotainment" -mindepth 1 -maxdepth 1 -type d -name 'starship-*')
 if [ "${STARSHIP_ISOLATE_USERS:-0}" = 1 ]; then
     python3 - "$cluster_run" "$infotainment_run" "$cluster_socket" "$infotainment_socket" <<'PY'
 from pathlib import Path

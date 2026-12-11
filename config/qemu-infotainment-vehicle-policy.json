@@ -1,5 +1,11 @@
 {
   "local": {
+    "0": {
+      "read": {
+        "signals": ["vehicle.speed", "doors.driver.ajar", "engine.rpm", "doors.driver.locked"]
+      },
+      "commands": ["set_cabin_temperature"]
+    },
     "10007": {
       "read": {
         "signals": ["vehicle.speed", "doors.driver.ajar", "engine.rpm", "doors.driver.locked"]

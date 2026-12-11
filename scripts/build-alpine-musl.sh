@@ -6,7 +6,7 @@ cd "$(dirname "$0")/.."
 ALPINE_BRANCH="${STARSHIP_ALPINE_BRANCH:-v3.24}"
 QEMU_ROOT="${STARSHIP_QEMU_ROOT:-.protostar/qemu}"
 SYSROOT_ABS="${PWD}/${QEMU_ROOT}/musl-sysroot"
-STAMP_FILE="${SYSROOT_ABS}/.stamp-${ALPINE_BRANCH}-qt6"
+STAMP_FILE="${SYSROOT_ABS}/.stamp-${ALPINE_BRANCH}-qt6-seccomp"
 CC_WRAPPER="${PWD}/${QEMU_ROOT}/musl-cc.sh"
 CXX_WRAPPER="${PWD}/${QEMU_ROOT}/musl-cxx.sh"
 
@@ -17,7 +17,7 @@ if ! rustup target list --installed | grep -qx "x86_64-unknown-linux-musl"; then
 fi
 
 if [ ! -f "${STAMP_FILE}" ]; then
-    echo "Preparing Alpine ${ALPINE_BRANCH} musl+Qt6 sysroot in ${SYSROOT_ABS}..."
+    echo "Preparing Alpine ${ALPINE_BRANCH} musl+Qt6+libseccomp sysroot in ${SYSROOT_ABS}..."
     rm -rf "${SYSROOT_ABS}"
     mkdir -p "${SYSROOT_ABS}"
     python3 - "${ALPINE_BRANCH}" "${SYSROOT_ABS}" <<'PY'
@@ -60,6 +60,8 @@ skip = {
 roots = [
     "musl",
     "musl-dev",
+    "libseccomp",
+    "libseccomp-dev",
     "libxkbcommon",
     "libxkbcommon-dev",
     "libgcc",

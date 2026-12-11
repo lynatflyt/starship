@@ -6,11 +6,16 @@ rust-version.workspace = true
 license.workspace = true
 
 [features]
+default = ["libseccomp"]
 dev-reload = []
+libseccomp = ["libcontainer/libseccomp"]
 
 [dependencies]
 anyhow.workspace = true
 libc = "0.2"
+libcgroups = { version = "0.8", default-features = false, features = ["v2"] }
+libcontainer = { version = "0.8", default-features = false, features = ["v2", "libseccomp"] }
+oci-spec = { version = "0.10", default-features = false, features = ["runtime"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.10"

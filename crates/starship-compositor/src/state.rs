@@ -15,7 +15,7 @@ use smithay::{
         protocol::wl_surface::WlSurface,
         Client, DisplayHandle, Resource,
     },
-    utils::{Clock, Logical, Monotonic, Point, Rectangle},
+    utils::{Clock, Logical, Monotonic, Point, Rectangle, SERIAL_COUNTER},
     wayland::{
         buffer::BufferHandler,
         compositor::{CompositorClientState, CompositorHandler, CompositorState},
@@ -78,6 +78,11 @@ pub struct Starship {
     /// The output
     pub output: Option<Output>,
     pub window_roles: HashMap<ObjectId, AppletRole>,
+    pub window_app_ids: HashMap<ObjectId, String>,
+    pub main_app_clients: HashMap<String, Client>,
+    pub main_app_pids: HashMap<String, i32>,
+    pub active_app_id: Option<String>,
+    pub last_app_presented: Option<(String, i32)>,
     has_quick_settings: bool,
 
     /// Ephemeral ClusterWidget lifecycle & anti-flood state
@@ -129,6 +134,11 @@ impl Starship {
             space,
             output: None,
             window_roles: HashMap::new(),
+            window_app_ids: HashMap::new(),
+            main_app_clients: HashMap::new(),
+            main_app_pids: HashMap::new(),
+            active_app_id: None,
+            last_app_presented: None,
             has_quick_settings,
             widget_client: None,
             widget_attached: false,
@@ -172,6 +182,66 @@ impl Starship {
                 let widget_w = (width - left_w).max(1);
                 Rectangle::new((left_w, status).into(), (widget_w, main_h).into())
             }
+        }
+    }
+
+    pub fn is_window_visible(&self, surface: &WlSurface, role: AppletRole) -> bool {
+        if role != AppletRole::MainContent {
+            return true;
+        }
+        match self.window_app_ids.get(&surface.id()) {
+            Some(app_id) => self.active_app_id.as_ref() == Some(app_id),
+            None => self.active_app_id.is_none(),
+        }
+    }
+
+    pub fn set_active_app(&mut self, app_id: String) {
+        if self.active_app_id.as_ref() == Some(&app_id) {
+            return;
+        }
+        info!(%app_id, "Switching foreground MainContent app");
+        self.active_app_id = Some(app_id);
+        self.last_app_presented = None;
+        if let Some(keyboard) = self.seat.get_keyboard() {
+            keyboard.set_focus(self, None, SERIAL_COUNTER.next_serial());
+        }
+    }
+
+    pub fn detach_app(&mut self, app_id: &str) {
+        let app_windows: Vec<_> = self
+            .space
+            .elements()
+            .filter(|window| {
+                window
+                    .toplevel()
+                    .and_then(|t| self.window_app_ids.get(&t.wl_surface().id()))
+                    .is_some_and(|id| id == app_id)
+            })
+            .cloned()
+            .collect();
+        for window in app_windows {
+            if let Some(toplevel) = window.toplevel() {
+                toplevel.send_close();
+                self.window_roles.remove(&toplevel.wl_surface().id());
+                self.window_app_ids.remove(&toplevel.wl_surface().id());
+            }
+            self.space.unmap_elem(&window);
+        }
+        self.main_app_pids.remove(app_id);
+        if let Some(client) = self.main_app_clients.remove(app_id) {
+            client.kill(
+                &self.display_handle,
+                smithay::reexports::wayland_server::backend::protocol::ProtocolError {
+                    code: 0,
+                    object_id: 0,
+                    object_interface: "wl_display".to_owned(),
+                    message: "app detached".to_owned(),
+                },
+            );
+        }
+        if self.active_app_id.as_deref() == Some(app_id) {
+            self.active_app_id = None;
+            self.last_app_presented = None;
         }
     }
 
@@ -233,26 +303,26 @@ impl Starship {
         &self,
         pos: Point<f64, Logical>,
     ) -> Option<(WlSurface, Point<f64, Logical>)> {
-        // Never route pointer or touch input to ephemeral ClusterWidget surfaces.
+        // Never route pointer or touch input to ephemeral ClusterWidget or background app surfaces.
         for window in self.space.elements().rev() {
             let Some(toplevel) = window.toplevel() else {
                 continue;
             };
-            if self
-                .window_roles
-                .get(&toplevel.wl_surface().id())
-                .is_some_and(|role| role.is_widget())
-            {
+            let surface = toplevel.wl_surface();
+            let Some(&role) = self.window_roles.get(&surface.id()) else {
+                continue;
+            };
+            if role.is_widget() || !self.is_window_visible(surface, role) {
                 continue;
             }
             let Some(window_loc) = self.space.element_location(window) else {
                 continue;
             };
             let local_pos = pos - window_loc.to_f64();
-            if let Some((surface, surface_loc)) =
+            if let Some((hit_surface, surface_loc)) =
                 window.surface_under(local_pos, WindowSurfaceType::ALL)
             {
-                return Some((surface, (window_loc + surface_loc).to_f64()));
+                return Some((hit_surface, (window_loc + surface_loc).to_f64()));
             }
         }
         None
@@ -391,11 +461,11 @@ impl XdgShellHandler for Starship {
     }
 
     fn new_toplevel(&mut self, surface: ToplevelSurface) {
-        let Some(role) = surface
-            .wl_surface()
-            .client()
-            .and_then(|client| client.get_data::<ClientState>().map(|data| data.role))
-        else {
+        let Some((role, app_id)) = surface.wl_surface().client().and_then(|client| {
+            client
+                .get_data::<ClientState>()
+                .map(|data| (data.role, data.app_id.clone()))
+        }) else {
             return;
         };
         if role.is_widget() {
@@ -414,14 +484,25 @@ impl XdgShellHandler for Starship {
         let geometry = self.role_geometry(role);
         surface.with_pending_state(|state| state.size = Some(geometry.size));
         surface.send_configure();
-        self.window_roles.insert(surface.wl_surface().id(), role);
+        let obj_id = surface.wl_surface().id();
+        self.window_roles.insert(obj_id.clone(), role);
+        if let Some(id) = app_id.as_ref() {
+            self.window_app_ids.insert(obj_id, id.clone());
+        }
         self.space
             .map_element(Window::new_wayland_window(surface), geometry.loc, false);
-        debug!(?role, ?geometry, "Mapped applet to its assigned zone");
+        debug!(
+            ?role,
+            ?app_id,
+            ?geometry,
+            "Mapped applet to its assigned zone"
+        );
     }
 
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
-        let removed_role = self.window_roles.remove(&surface.wl_surface().id());
+        let obj_id = surface.wl_surface().id();
+        let removed_role = self.window_roles.remove(&obj_id);
+        let removed_app = self.window_app_ids.remove(&obj_id);
         let window = self
             .space
             .elements()
@@ -440,6 +521,11 @@ impl XdgShellHandler for Starship {
             self.widget_client = None;
             self.pending_widget_events
                 .push(CompositorCtlEvent::Disconnected);
+        }
+        if let Some(app_id) = removed_app {
+            if self.active_app_id.as_ref() == Some(&app_id) {
+                self.last_app_presented = None;
+            }
         }
     }
 
@@ -511,6 +597,7 @@ delegate_output!(Starship);
 /// Per-client state
 pub struct ClientState {
     pub role: AppletRole,
+    pub app_id: Option<String>,
     pub compositor_state: CompositorClientState,
 }
 

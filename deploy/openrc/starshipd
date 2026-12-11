@@ -14,7 +14,7 @@ error_log="/var/log/starshipd.log"
 
 depend() {
     need localmount seatd
-    after starship-dev-overlay starship-board-net starship-vehicled modules
+    after starship-dev-overlay starship-board-net starship-vehicled starship-phoned modules
 }
 
 start_pre() {
@@ -28,5 +28,8 @@ start_pre() {
     fi
     if [ "${STARSHIP_PROFILE:-cluster}" = "cluster" ]; then
         export STARSHIP_VEHICLE_OPENRC_SERVICE="${STARSHIP_VEHICLE_OPENRC_SERVICE:-starship-vehicled}"
+    else
+        export STARSHIP_PHONE_LOCAL_SOCKET="${STARSHIP_PHONE_LOCAL_SOCKET:-/run/starship-phone/phone.sock}"
+        export STARSHIP_LOCATION_LOCAL_SOCKET="${STARSHIP_LOCATION_LOCAL_SOCKET:-/run/starship-phone/location.sock}"
     fi
 }

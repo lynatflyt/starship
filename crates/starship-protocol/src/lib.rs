@@ -1,3 +1,10 @@
+pub mod ancs;
+pub mod app_broker;
+pub mod app_manifest;
+pub mod companion_proto;
+pub mod location_ipc;
+pub mod nmea;
+pub mod phone_ipc;
 pub mod protostar;
 pub mod vehicle_ipc;
 pub mod vehicle_signals;

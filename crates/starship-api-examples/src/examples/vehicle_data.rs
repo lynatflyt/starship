@@ -1,3 +1,4 @@
+use super::app_sandbox::AppSandboxModule;
 use serde::{Deserialize, Serialize};
 use starship_protocol::{
     protostar::{Reading, WriteMode},
@@ -70,13 +71,15 @@ struct StateInner {
 }
 
 pub struct VehicleDataModule {
+    sandbox: Arc<AppSandboxModule>,
     inner: Mutex<StateInner>,
 }
 
 impl VehicleDataModule {
-    pub fn new() -> Arc<Self> {
-        let socket_path = resolve_vehicle_socket();
+    pub fn new(sandbox: Arc<AppSandboxModule>) -> Arc<Self> {
+        let socket_path = resolve_vehicle_display(&sandbox);
         Arc::new(Self {
+            sandbox,
             inner: Mutex::new(StateInner {
                 socket_path,
                 status_label: "On Request".to_owned(),
@@ -90,7 +93,7 @@ impl VehicleDataModule {
                 heartbeats: 0,
                 last_latency: "—".to_owned(),
                 last_command: "None sent".to_owned(),
-                raw_json: "Click 'Request State (GetState)' to query vehicle.sock on demand.\n\nNote: Access depends on starship-vehicled UID policy and socket permissions."
+                raw_json: "Click 'Request State (GetState)' to query vehicle IPC on demand.\n\nNote: Access depends on app manifest capabilities and starship-vehicled policy."
                     .to_owned(),
                 next_cmd_id: 1,
                 showing_command_result: false,
@@ -127,9 +130,9 @@ impl VehicleDataModule {
     }
 
     fn request_get_state(&self) -> Result<(), String> {
-        let socket_path = resolve_vehicle_socket();
+        let socket_path = resolve_vehicle_display(&self.sandbox);
         let started = Instant::now();
-        let result = query_once(&socket_path, &Request::GetState);
+        let result = query_once(&self.sandbox, &socket_path, &Request::GetState);
         let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
 
         let mut guard = self.inner.lock().expect("vehicle data mutex");
@@ -177,9 +180,9 @@ impl VehicleDataModule {
                 return;
             }
         }
-        let socket_path = resolve_vehicle_socket();
+        let socket_path = resolve_vehicle_display(&self.sandbox);
         let started = Instant::now();
-        let result = query_once(&socket_path, &Request::GetState);
+        let result = query_once(&self.sandbox, &socket_path, &Request::GetState);
         let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
 
         let mut guard = self.inner.lock().expect("vehicle data mutex");
@@ -224,7 +227,7 @@ impl VehicleDataModule {
     fn toggle_subscribe(self: &Arc<Self>) -> Result<(), String> {
         let (should_start, gen, socket_path) = {
             let mut guard = self.inner.lock().expect("vehicle data mutex");
-            guard.socket_path = resolve_vehicle_socket();
+            guard.socket_path = resolve_vehicle_display(&self.sandbox);
             guard.subscribe_gen += 1;
             if guard.subscribing {
                 guard.subscribing = false;
@@ -247,7 +250,7 @@ impl VehicleDataModule {
     }
 
     fn run_subscription(self: Arc<Self>, gen: u64, socket_path: PathBuf) {
-        let mut stream = match UnixStream::connect(&socket_path) {
+        let mut stream = match open_vehicle_stream(&self.sandbox, &socket_path) {
             Ok(s) => s,
             Err(err) => {
                 let mut guard = self.inner.lock().expect("vehicle data mutex");
@@ -337,7 +340,8 @@ impl VehicleDataModule {
                             (
                                 "Feed Closed",
                                 "warn",
-                                "vehicled closed active stream (daemon restarted or stopped)".to_owned(),
+                                "vehicled closed active stream (daemon restarted or stopped)"
+                                    .to_owned(),
                             )
                         } else {
                             let (label, detail) = classify_io_error(&err);
@@ -356,7 +360,7 @@ impl VehicleDataModule {
     fn send_command(&self, tenths_celsius: i16) -> Result<(), String> {
         let (socket_path, cmd_id) = {
             let mut guard = self.inner.lock().expect("vehicle data mutex");
-            guard.socket_path = resolve_vehicle_socket();
+            guard.socket_path = resolve_vehicle_display(&self.sandbox);
             let id = guard.next_cmd_id;
             guard.next_cmd_id += 1;
             (guard.socket_path.clone(), id)
@@ -367,7 +371,7 @@ impl VehicleDataModule {
             action: Action::SetCabinTemperature { tenths_celsius },
         };
         let started = Instant::now();
-        let result = query_once(&socket_path, &req);
+        let result = query_once(&self.sandbox, &socket_path, &req);
         let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
 
         let mut guard = self.inner.lock().expect("vehicle data mutex");
@@ -399,6 +403,13 @@ impl VehicleDataModule {
     }
 }
 
+fn resolve_vehicle_display(sandbox: &AppSandboxModule) -> PathBuf {
+    if sandbox.is_broker_active() {
+        return PathBuf::from("broker://vehicle (STARSHIP_BROKER_FD)");
+    }
+    resolve_vehicle_socket()
+}
+
 fn resolve_vehicle_socket() -> PathBuf {
     if let Some(path) = env::var_os("STARSHIP_VEHICLE_LOCAL_SOCKET") {
         return PathBuf::from(path);
@@ -421,8 +432,16 @@ fn resolve_vehicle_socket() -> PathBuf {
     PathBuf::from("/run/starship-vehicle/vehicle.sock")
 }
 
-fn query_once(path: &PathBuf, req: &Request) -> io::Result<Response> {
-    let mut stream = UnixStream::connect(path)?;
+fn open_vehicle_stream(sandbox: &AppSandboxModule, path: &PathBuf) -> io::Result<UnixStream> {
+    if sandbox.is_broker_active() {
+        sandbox.request_vehicle_stream()
+    } else {
+        UnixStream::connect(path)
+    }
+}
+
+fn query_once(sandbox: &AppSandboxModule, path: &PathBuf, req: &Request) -> io::Result<Response> {
+    let mut stream = open_vehicle_stream(sandbox, path)?;
     stream.set_read_timeout(Some(Duration::from_secs(2)))?;
     stream.set_write_timeout(Some(Duration::from_secs(1)))?;
     stream.write_all(&encode(req)?)?;
@@ -545,8 +564,9 @@ fn project_signal_rows(state: Option<&State>) -> Vec<SignalRow> {
 fn classify_io_error(err: &io::Error) -> (&'static str, String) {
     match err.kind() {
         io::ErrorKind::PermissionDenied => (
-            "FS Denied",
-            "Filesystem permission denied (UID/GID not granted socket access)".to_owned(),
+            "Denied",
+            "Broker/filesystem permission denied (check manifest capability or UID policy)"
+                .to_owned(),
         ),
         io::ErrorKind::NotFound => (
             "No Socket",

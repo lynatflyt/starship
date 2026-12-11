@@ -14,6 +14,10 @@ pub const CLUSTER_UI: u32 = 10003;
 pub const DISPLAY: u32 = 10004;
 pub const VEHICLE_CLIENTS: u32 = 10006;
 pub const INFOTAINMENT_UI: u32 = 10007;
+#[allow(dead_code)]
+pub const PHONE_DAEMON: u32 = 10008;
+#[allow(dead_code)]
+pub const PHONE_CLIENTS: u32 = 10009;
 
 pub fn launch(command: &mut Command, uid: u32, gid: u32) {
     command.uid(uid).gid(gid);

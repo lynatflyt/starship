@@ -25,16 +25,20 @@ target/
 *.md
 **/*.md
 
-# Track READMEs and root architecture/protocol docs
-!/ProtoStar.MD
-!/STARTUP_ARCHITECTURE.md
-!README.md
-!readme.md
-!README.MD
+# Track READMEs and docs/ architecture/protocol markdown files
+!/docs/
+!/docs/*.md
+!/docs/*.MD
+!/docs/**/*.md
+!/docs/**/*.MD
+!/README.md
+!/readme.md
+!/README.MD
 !**/README.md
 !**/readme.md
 !**/README.MD
 
-# Host-side ProtoStar simulator state
+# Host-side ProtoStar & iPhone simulator state
 /.protostar/
+/.iphone-sim/
 /scripts/__pycache__/

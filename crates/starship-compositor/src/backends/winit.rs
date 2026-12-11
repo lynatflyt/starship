@@ -33,13 +33,15 @@ use smithay::{
 };
 use starship_common::{
     launch::{AppletRole, WIDGET_CTL_SOCKET},
-    widget_ctl::{recv_with_fds, CompositorCtlCmd, CompositorCtlEvent},
+    widget_ctl::{
+        drain_ctl_commands, recv_with_fds, CompositorCtlEvent, DecodedCtlCmd,
+    },
 };
 use std::{
-    collections::{hash_map::Entry, HashMap},
+    collections::{hash_map::Entry, HashMap, VecDeque},
     env, fs,
     io::{self, Write},
-    os::fd::AsRawFd,
+    os::fd::{AsRawFd, OwnedFd},
     os::unix::{
         fs::MetadataExt,
         fs::PermissionsExt,
@@ -186,9 +188,27 @@ fn bind_widget_ctl(runtime: &Path) -> Result<UnixListener> {
     Ok(listener)
 }
 
+struct CtlState {
+    stream: Option<UnixStream>,
+    rx_buf: Vec<u8>,
+    rx_fds: VecDeque<OwnedFd>,
+    decoded: VecDeque<DecodedCtlCmd>,
+}
+
+impl Default for CtlState {
+    fn default() -> Self {
+        Self {
+            stream: None,
+            rx_buf: Vec::new(),
+            rx_fds: VecDeque::new(),
+            decoded: VecDeque::new(),
+        }
+    }
+}
+
 fn poll_widget_ctl(
     listener: &UnixListener,
-    ctl_stream: &mut Option<UnixStream>,
+    ctl: &mut CtlState,
     state: &mut Starship,
 ) {
     loop {
@@ -197,7 +217,10 @@ fn poll_widget_ctl(
                 if let Err(err) = stream.set_nonblocking(true) {
                     warn!(%err, "Failed to set widget-ctl client nonblocking");
                 } else {
-                    *ctl_stream = Some(stream);
+                    ctl.stream = Some(stream);
+                    ctl.rx_buf.clear();
+                    ctl.rx_fds.clear();
+                    ctl.decoded.clear();
                 }
             }
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
@@ -209,23 +232,31 @@ fn poll_widget_ctl(
     }
 
     let mut drop_stream = false;
-    if let Some(stream) = ctl_stream.as_mut() {
-        let mut buf = [0u8; 64];
+    if let Some(stream) = ctl.stream.as_mut() {
+        let mut buf = [0u8; 512];
         loop {
             match recv_with_fds(stream.as_raw_fd(), &mut buf) {
                 Ok((0, _)) => {
                     drop_stream = true;
                     break;
                 }
-                Ok((n, mut fds)) => {
-                    for &opcode in &buf[..n] {
-                        match CompositorCtlCmd::from_u8(opcode) {
-                            Some(CompositorCtlCmd::AttachWidget) => {
-                                if let Some(fd) = fds.pop() {
+                Ok((n, fds)) => {
+                    ctl.rx_buf.extend_from_slice(&buf[..n]);
+                    ctl.rx_fds.extend(fds);
+                    if let Err(err) = drain_ctl_commands(&mut ctl.rx_buf, &mut ctl.decoded) {
+                        warn!(%err, "Invalid widget-ctl command framing");
+                        drop_stream = true;
+                        break;
+                    }
+                    while let Some(cmd) = ctl.decoded.pop_front() {
+                        match cmd {
+                            DecodedCtlCmd::AttachWidget => {
+                                if let Some(fd) = ctl.rx_fds.pop_front() {
                                     state.detach_widget(false);
                                     let widget_stream = UnixStream::from(fd);
                                     let data = ClientState {
                                         role: AppletRole::ClusterWidget,
+                                        app_id: None,
                                         compositor_state: Default::default(),
                                     };
                                     match state
@@ -249,11 +280,47 @@ fn poll_widget_ctl(
                                     warn!("AttachWidget missing socket FD");
                                 }
                             }
-                            Some(CompositorCtlCmd::DetachWidget) => {
+                            DecodedCtlCmd::DetachWidget => {
                                 state.detach_widget(false);
                             }
-                            None => {
-                                warn!(opcode, "Unknown widget-ctl command");
+                            DecodedCtlCmd::AttachApp { app_id } => {
+                                if let Some(fd) = ctl.rx_fds.pop_front() {
+                                    state.detach_app(&app_id);
+                                    let app_stream = UnixStream::from(fd);
+                                    let data = ClientState {
+                                        role: AppletRole::MainContent,
+                                        app_id: Some(app_id.clone()),
+                                        compositor_state: Default::default(),
+                                    };
+                                    match state
+                                        .display_handle
+                                        .insert_client(app_stream, Arc::new(data))
+                                    {
+                                        Ok(client) => {
+                                            state.main_app_clients.insert(app_id.clone(), client);
+                                            if state.active_app_id.is_none() {
+                                                state.set_active_app(app_id.clone());
+                                            }
+                                            info!(%app_id, "Attached MainContent app Wayland socket");
+                                        }
+                                        Err(err) => {
+                                            warn!(%app_id, %err, "Failed to insert MainContent app client");
+                                        }
+                                    }
+                                } else {
+                                    warn!(%app_id, "AttachApp missing socket FD");
+                                }
+                            }
+                            DecodedCtlCmd::SetActiveApp { app_id } => {
+                                state.set_active_app(app_id);
+                            }
+                            DecodedCtlCmd::DetachApp { app_id } => {
+                                state.detach_app(&app_id);
+                            }
+                            DecodedCtlCmd::SetAppPid { app_id, pid } => {
+                                if pid > 0 {
+                                    state.main_app_pids.insert(app_id, pid as i32);
+                                }
                             }
                         }
                     }
@@ -268,7 +335,10 @@ fn poll_widget_ctl(
         }
     }
     if drop_stream {
-        *ctl_stream = None;
+        ctl.stream = None;
+        ctl.rx_buf.clear();
+        ctl.rx_fds.clear();
+        ctl.decoded.clear();
     }
 }
 
@@ -414,6 +484,7 @@ pub fn run() -> Result<()> {
             .insert_source(socket, move |stream, _, state| {
                 let data = ClientState {
                     role,
+                    app_id: None,
                     compositor_state: Default::default(),
                 };
                 if let Err(error) = state.display_handle.insert_client(stream, Arc::new(data)) {
@@ -424,7 +495,7 @@ pub fn run() -> Result<()> {
     }
 
     let widget_ctl_listener = bind_widget_ctl(runtime)?;
-    let mut widget_ctl_stream: Option<UnixStream> = None;
+    let mut widget_ctl_state = CtlState::default();
 
     state.backend = Some(backend);
 
@@ -438,7 +509,7 @@ pub fn run() -> Result<()> {
     // Main event loop
     let mut running = true;
     while running {
-        poll_widget_ctl(&widget_ctl_listener, &mut widget_ctl_stream, &mut state);
+        poll_widget_ctl(&widget_ctl_listener, &mut widget_ctl_state, &mut state);
 
         // Dispatch winit events
         winit_event_loop.dispatch_new_events(|event| match event {
@@ -541,7 +612,19 @@ pub fn run() -> Result<()> {
                     .push(CompositorCtlEvent::Presented(pid as u32));
             }
         }
-        flush_widget_ctl_events(&mut widget_ctl_stream, &mut state);
+        if let (Some(active_id), Some(&pid)) = (
+            state.active_app_id.as_ref(),
+            visible.get(&AppletRole::MainContent),
+        ) {
+            let entry = (active_id.clone(), pid);
+            if pid > 0 && state.last_app_presented.as_ref() != Some(&entry) {
+                state.last_app_presented = Some(entry);
+                state
+                    .pending_widget_events
+                    .push(CompositorCtlEvent::AppPresented(pid as u32));
+            }
+        }
+        flush_widget_ctl_events(&mut widget_ctl_state.stream, &mut state);
         presented = visible;
         display.flush_clients().context("flush Wayland clients")?;
         event_loop
@@ -769,6 +852,9 @@ fn render_frame(
         if !role.is_widget() && failures.contains_key(&role) {
             continue;
         }
+        if !state.is_window_visible(surface, role) {
+            continue;
+        }
         let location = state.space.element_location(window).unwrap_or_default();
         let elements: Vec<WaylandSurfaceRenderElement<GlesRenderer>> = window.render_elements(
             renderer,
@@ -792,11 +878,18 @@ fn render_frame(
             widget_elements.extend(cropped.into_iter().map(CompositorRenderElement::from));
         } else {
             if !elements.is_empty() {
-                if let Some(credentials) = surface
-                    .client()
-                    .and_then(|client| client.get_credentials(&state.display_handle).ok())
-                {
-                    visible.entry(role).or_insert(credentials.pid);
+                let reported_pid = state
+                    .window_app_ids
+                    .get(&surface.id())
+                    .and_then(|app_id| state.main_app_pids.get(app_id).copied())
+                    .or_else(|| {
+                        surface
+                            .client()
+                            .and_then(|client| client.get_credentials(&state.display_handle).ok())
+                            .map(|credentials| credentials.pid)
+                    });
+                if let Some(pid) = reported_pid {
+                    visible.entry(role).or_insert(pid);
                 }
             }
             render_elements.extend(elements.into_iter().map(CompositorRenderElement::from));

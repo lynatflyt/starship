@@ -48,7 +48,7 @@ private:
     QTimer *m_timer = nullptr;
     QByteArray m_lastJson;
     QVariantMap m_snapshot;
-    QString m_activePage = QStringLiteral("cluster_widget");
+    QString m_activePage = QStringLiteral("app_sandbox");
     QString m_lastError;
     QString m_qmlError;
 };

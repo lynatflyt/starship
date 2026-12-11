@@ -1,0 +1,23 @@
+[package]
+name = "iphone-sim"
+description = "External host-side iPhone + NMEA GNSS protocol simulator and Qt 6 bench GUI for Starship"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+libc = "0.2"
+serde.workspace = true
+serde_json.workspace = true
+starship-protocol.workspace = true
+tokio = { workspace = true, features = ["io-util", "net", "process", "signal", "sync", "time"] }
+zbus = { version = "5", default-features = false, features = ["tokio"] }
+
+[build-dependencies]
+cc = "1.2"
+pkg-config = "0.3"
+
+[dev-dependencies]
+starship-phoned = { path = "../starship-phoned" }

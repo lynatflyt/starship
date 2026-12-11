@@ -1,3 +1,4 @@
+use super::app_sandbox::AppSandboxModule;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use starship_common::widget_ctl::recv_with_fds;
@@ -138,14 +139,24 @@ impl StateInner {
 }
 
 pub struct ClusterWidgetModule {
+    sandbox: Arc<AppSandboxModule>,
     inner: Mutex<StateInner>,
 }
 
 impl ClusterWidgetModule {
-    pub fn new() -> Arc<Self> {
-        let host_socket = resolve_host_socket();
-        let host_socket_ready = is_socket_path(&host_socket);
-        let board_socket_present = resolve_board_socket().is_some_and(|p| p.exists());
+    pub fn new(sandbox: Arc<AppSandboxModule>) -> Arc<Self> {
+        let (host_socket, host_socket_ready, board_socket_present) = if sandbox.is_broker_active() {
+            (
+                PathBuf::from("broker://cluster_widget (STARSHIP_BROKER_FD)"),
+                true,
+                false,
+            )
+        } else {
+            let hs = resolve_host_socket();
+            let ready = is_socket_path(&hs);
+            let board = resolve_board_socket().is_some_and(|p| p.exists());
+            (hs, ready, board)
+        };
         let (bundle_status, bundle_sha_short) = match load_widget_bundle() {
             Ok(info) => {
                 let mb = info.bytes.len() as f64 / (1024.0 * 1024.0);
@@ -172,6 +183,7 @@ impl ClusterWidgetModule {
         ));
 
         let module = Arc::new(Self {
+            sandbox,
             inner: Mutex::new(StateInner {
                 generation: 0,
                 host_socket,
@@ -211,9 +223,19 @@ impl ClusterWidgetModule {
     }
 
     pub fn refresh_link_status(&self) {
-        let host_socket = resolve_host_socket();
-        let host_socket_ready = is_socket_path(&host_socket);
-        let board_socket_present = resolve_board_socket().is_some_and(|p| p.exists());
+        let (host_socket, host_socket_ready, board_socket_present) =
+            if self.sandbox.is_broker_active() {
+                (
+                    PathBuf::from("broker://cluster_widget (STARSHIP_BROKER_FD)"),
+                    true,
+                    false,
+                )
+            } else {
+                let hs = resolve_host_socket();
+                let ready = is_socket_path(&hs);
+                let board = resolve_board_socket().is_some_and(|p| p.exists());
+                (hs, ready, board)
+            };
         let mut guard = self.inner.lock().expect("cluster widget mutex");
         guard.host_socket = host_socket;
         guard.host_socket_ready = host_socket_ready;
@@ -314,7 +336,11 @@ impl ClusterWidgetModule {
                 }
             }
             guard.generation += 1;
-            guard.host_socket = resolve_host_socket();
+            guard.host_socket = if self.sandbox.is_broker_active() {
+                PathBuf::from("broker://cluster_widget (STARSHIP_BROKER_FD)")
+            } else {
+                resolve_host_socket()
+            };
             guard.bundle_status = format!(
                 "{} ({:.2} MiB)",
                 bundle
@@ -352,7 +378,12 @@ impl ClusterWidgetModule {
     }
 
     fn run_session(self: Arc<Self>, generation: u64, host_socket: PathBuf, bundle: BundleInfo) {
-        let mut host_stream = match UnixStream::connect(&host_socket) {
+        let stream_res = if self.sandbox.is_broker_active() {
+            self.sandbox.request_cluster_widget_stream()
+        } else {
+            UnixStream::connect(&host_socket)
+        };
+        let mut host_stream = match stream_res {
             Ok(s) => s,
             Err(err) => {
                 self.fail_session(

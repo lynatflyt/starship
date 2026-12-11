@@ -1,0 +1,77 @@
+#!/bin/sh
+# Runs asynchronously in the background (never blocking UI startup):
+# - Configures the SSH management NIC (STARSHIP_MGMT_MAC) statically with 10.0.2.15/24 and
+#   strips any default route off it so SSH/qemu-push work immediately without DHCP delay.
+# - Watches the dedicated Infotainment WAN/tether NIC (STARSHIP_WAN_MAC) carrier state:
+#   runs udhcpc when carrier comes UP and flushes IP/routes/DNS immediately when carrier drops.
+set -eu
+
+find_iface_by_mac() {
+    target_mac=$1
+    [ -n "${target_mac}" ] || return 1
+    for addr_file in /sys/class/net/*/address; do
+        [ -r "${addr_file}" ] || continue
+        read -r mac < "${addr_file}" || continue
+        if [ "${mac}" = "${target_mac}" ]; then
+            iface="${addr_file%/address}"
+            printf '%s\n' "${iface##*/}"
+            return 0
+        fi
+    done
+    return 1
+}
+
+configure_mgmt_iface() {
+    if [ -n "${STARSHIP_MGMT_MAC:-}" ]; then
+        if mgmt_iface="$(find_iface_by_mac "${STARSHIP_MGMT_MAC}")"; then
+            ip link set "${mgmt_iface}" up 2>/dev/null || :
+            ip addr replace 10.0.2.15/24 dev "${mgmt_iface}" 2>/dev/null || :
+            ip route del default dev "${mgmt_iface}" 2>/dev/null || :
+        fi
+    fi
+}
+
+# Bring up SSH management NIC right away without waiting for DHCP.
+configure_mgmt_iface
+
+wan_iface=""
+tries=0
+while [ "${tries}" -lt 60 ]; do
+    if wan_iface="$(find_iface_by_mac "${STARSHIP_WAN_MAC:-}")"; then
+        break
+    fi
+    tries=$((tries + 1))
+    sleep 0.2
+done
+
+if [ -z "${wan_iface}" ]; then
+    echo "starship-wan-watch: WAN NIC (${STARSHIP_WAN_MAC:-unset}) not present; exiting"
+    exit 0
+fi
+
+ip link set "${wan_iface}" up || :
+configure_mgmt_iface
+
+last_carrier=""
+while true; do
+    configure_mgmt_iface
+    carrier="0"
+    if [ -r "/sys/class/net/${wan_iface}/carrier" ]; then
+        read -r carrier < "/sys/class/net/${wan_iface}/carrier" 2>/dev/null || carrier="0"
+    fi
+
+    if [ "${carrier}" = "1" ] && [ "${last_carrier}" != "1" ]; then
+        echo "starship-wan-watch: ${wan_iface} carrier UP — requesting DHCP"
+        udhcpc -i "${wan_iface}" -n -q -t 5 -T 1 >/dev/null 2>&1 || :
+        configure_mgmt_iface
+        last_carrier="1"
+    elif [ "${carrier}" != "1" ] && [ "${last_carrier}" != "0" ]; then
+        echo "starship-wan-watch: ${wan_iface} carrier DOWN — flushing WAN routes & DNS"
+        ip route flush dev "${wan_iface}" 2>/dev/null || :
+        ip addr flush dev "${wan_iface}" 2>/dev/null || :
+        : > /etc/resolv.conf 2>/dev/null || :
+        last_carrier="0"
+    fi
+
+    sleep 0.5
+done

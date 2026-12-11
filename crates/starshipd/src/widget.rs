@@ -953,6 +953,7 @@ async fn handle_cluster_board_client(
                                                 let _ = send_board_control(&mut board_wr, &BoardControlEvent::NotPresented { session_id: sid, reason: DropReason::Crashed }).await;
                                                 break;
                                             }
+                                            CompositorCtlEvent::AppPresented(_) => {}
                                         }
                                     }
                                 }
@@ -1371,7 +1372,7 @@ impl HostRequestReader {
     }
 }
 
-async fn handle_infotainment_app(
+pub(crate) async fn handle_infotainment_app(
     app_stream: UnixStream,
     board_endpoint: Option<BoardEndpoint>,
     session_id: u64,

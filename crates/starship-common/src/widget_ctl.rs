@@ -1,6 +1,8 @@
-//! Minimal FD-passing helpers and compositor control protocol for ephemeral cluster widgets.
+//! Minimal FD-passing helpers and compositor control protocol for ephemeral cluster widgets
+//! and containerized infotainment apps.
 
 use std::{
+    collections::VecDeque,
     io, mem,
     os::fd::{FromRawFd, OwnedFd, RawFd},
     ptr,
@@ -13,6 +15,14 @@ pub enum CompositorCtlCmd {
     AttachWidget = 1,
     /// Unmap and disconnect any currently attached ClusterWidget client.
     DetachWidget = 2,
+    /// Attach a MainContent app (`[3, len, app_id...]` + 1 Wayland socket FD via SCM_RIGHTS).
+    AttachApp = 3,
+    /// Make the named attached app the active foreground MainContent surface (`[4, len, app_id...]`).
+    SetActiveApp = 4,
+    /// Disconnect and unmap the named MainContent app (`[5, len, app_id...]`).
+    DetachApp = 5,
+    /// Record the OS PID for an attached MainContent app (`[6, u32_be(pid), len, app_id...]`).
+    SetAppPid = 6,
 }
 
 impl CompositorCtlCmd {
@@ -20,9 +30,142 @@ impl CompositorCtlCmd {
         match v {
             1 => Some(Self::AttachWidget),
             2 => Some(Self::DetachWidget),
+            3 => Some(Self::AttachApp),
+            4 => Some(Self::SetActiveApp),
+            5 => Some(Self::DetachApp),
+            6 => Some(Self::SetAppPid),
             _ => None,
         }
     }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DecodedCtlCmd {
+    AttachWidget,
+    DetachWidget,
+    AttachApp { app_id: String },
+    SetActiveApp { app_id: String },
+    DetachApp { app_id: String },
+    SetAppPid { app_id: String, pid: u32 },
+}
+
+pub fn encode_app_pid_cmd(app_id: &str, pid: u32) -> io::Result<Vec<u8>> {
+    let bytes = app_id.as_bytes();
+    if bytes.is_empty() || bytes.len() > 200 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "app_id length must be 1..=200 bytes",
+        ));
+    }
+    let mut out = Vec::with_capacity(6 + bytes.len());
+    out.push(CompositorCtlCmd::SetAppPid as u8);
+    out.extend_from_slice(&pid.to_be_bytes());
+    out.push(bytes.len() as u8);
+    out.extend_from_slice(bytes);
+    Ok(out)
+}
+
+pub fn encode_app_ctl_cmd(cmd: CompositorCtlCmd, app_id: &str) -> io::Result<Vec<u8>> {
+    let bytes = app_id.as_bytes();
+    if bytes.is_empty() || bytes.len() > 200 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "app_id length must be 1..=200 bytes",
+        ));
+    }
+    let mut out = Vec::with_capacity(2 + bytes.len());
+    out.push(cmd as u8);
+    out.push(bytes.len() as u8);
+    out.extend_from_slice(bytes);
+    Ok(out)
+}
+
+/// Consume as many complete commands as possible from `buf`, leaving any partial tail intact.
+pub fn drain_ctl_commands(buf: &mut Vec<u8>, out: &mut VecDeque<DecodedCtlCmd>) -> io::Result<()> {
+    let mut pos = 0usize;
+    while pos < buf.len() {
+        let opcode = buf[pos];
+        match CompositorCtlCmd::from_u8(opcode) {
+            Some(CompositorCtlCmd::AttachWidget) => {
+                out.push_back(DecodedCtlCmd::AttachWidget);
+                pos += 1;
+            }
+            Some(CompositorCtlCmd::DetachWidget) => {
+                out.push_back(DecodedCtlCmd::DetachWidget);
+                pos += 1;
+            }
+            Some(
+                cmd @ (CompositorCtlCmd::AttachApp
+                | CompositorCtlCmd::SetActiveApp
+                | CompositorCtlCmd::DetachApp),
+            ) => {
+                if pos + 2 > buf.len() {
+                    break;
+                }
+                let len = buf[pos + 1] as usize;
+                if len == 0 || len > 200 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid app_id length in compositor ctl command",
+                    ));
+                }
+                if pos + 2 + len > buf.len() {
+                    break;
+                }
+                let app_id = std::str::from_utf8(&buf[pos + 2..pos + 2 + len])
+                    .map_err(|_| {
+                        io::Error::new(io::ErrorKind::InvalidData, "invalid UTF-8 app_id")
+                    })?
+                    .to_owned();
+                let decoded = match cmd {
+                    CompositorCtlCmd::AttachApp => DecodedCtlCmd::AttachApp { app_id },
+                    CompositorCtlCmd::SetActiveApp => DecodedCtlCmd::SetActiveApp { app_id },
+                    CompositorCtlCmd::DetachApp => DecodedCtlCmd::DetachApp { app_id },
+                    _ => unreachable!(),
+                };
+                out.push_back(decoded);
+                pos += 2 + len;
+            }
+            Some(CompositorCtlCmd::SetAppPid) => {
+                if pos + 6 > buf.len() {
+                    break;
+                }
+                let pid = u32::from_be_bytes([
+                    buf[pos + 1],
+                    buf[pos + 2],
+                    buf[pos + 3],
+                    buf[pos + 4],
+                ]);
+                let len = buf[pos + 5] as usize;
+                if len == 0 || len > 200 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid app_id length in SetAppPid command",
+                    ));
+                }
+                if pos + 6 + len > buf.len() {
+                    break;
+                }
+                let app_id = std::str::from_utf8(&buf[pos + 6..pos + 6 + len])
+                    .map_err(|_| {
+                        io::Error::new(io::ErrorKind::InvalidData, "invalid UTF-8 app_id")
+                    })?
+                    .to_owned();
+                out.push_back(DecodedCtlCmd::SetAppPid { app_id, pid });
+                pos += 6 + len;
+            }
+            None => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("unknown compositor ctl opcode {opcode}"),
+                ));
+            }
+        }
+    }
+    if pos > 0 {
+        buf.drain(..pos);
+    }
+    Ok(())
 }
 
 #[repr(u8)]
@@ -47,6 +190,7 @@ pub enum CompositorCtlEvent {
     Presented(u32),
     Disconnected,
     Dropped(WidgetDropCause),
+    AppPresented(u32),
 }
 
 impl CompositorCtlEvent {
@@ -58,6 +202,10 @@ impl CompositorCtlEvent {
             }
             Self::Disconnected => [2, 0, 0, 0, 0],
             Self::Dropped(cause) => [3, cause as u8, 0, 0, 0],
+            Self::AppPresented(pid) => {
+                let p = pid.to_be_bytes();
+                [4, p[0], p[1], p[2], p[3]]
+            }
         }
     }
 
@@ -70,6 +218,9 @@ impl CompositorCtlEvent {
             3 => WidgetDropCause::from_u8(bytes[1])
                 .map(Self::Dropped)
                 .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "unknown drop cause")),
+            4 => Ok(Self::AppPresented(u32::from_be_bytes([
+                bytes[1], bytes[2], bytes[3], bytes[4],
+            ]))),
             _ => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "unknown compositor ctl event",
@@ -238,9 +389,59 @@ mod tests {
             CompositorCtlEvent::Presented(4242),
             CompositorCtlEvent::Disconnected,
             CompositorCtlEvent::Dropped(WidgetDropCause::CommitFlood),
+            CompositorCtlEvent::AppPresented(7777),
         ] {
             let bytes = ev.encode();
             assert_eq!(CompositorCtlEvent::decode(&bytes).unwrap(), ev);
         }
+    }
+
+    #[test]
+    fn app_ctl_commands_decode_incrementally() {
+        let a = encode_app_ctl_cmd(CompositorCtlCmd::AttachApp, "org.starship.music").unwrap();
+        let b =
+            encode_app_ctl_cmd(CompositorCtlCmd::SetActiveApp, "org.starship.examples").unwrap();
+        let c = encode_app_pid_cmd("org.starship.examples", 9876).unwrap();
+        let d = encode_app_ctl_cmd(CompositorCtlCmd::DetachApp, "org.starship.music").unwrap();
+
+        let mut stream = Vec::new();
+        stream.push(CompositorCtlCmd::DetachWidget as u8);
+        stream.extend_from_slice(&a[..4]); // partial
+        let mut out = VecDeque::new();
+        drain_ctl_commands(&mut stream, &mut out).unwrap();
+        assert_eq!(out.pop_front(), Some(DecodedCtlCmd::DetachWidget));
+        assert!(out.is_empty());
+
+        stream.extend_from_slice(&a[4..]);
+        stream.extend_from_slice(&b);
+        stream.extend_from_slice(&c);
+        stream.extend_from_slice(&d);
+        drain_ctl_commands(&mut stream, &mut out).unwrap();
+        assert!(stream.is_empty());
+        assert_eq!(
+            out.pop_front(),
+            Some(DecodedCtlCmd::AttachApp {
+                app_id: "org.starship.music".to_owned()
+            })
+        );
+        assert_eq!(
+            out.pop_front(),
+            Some(DecodedCtlCmd::SetActiveApp {
+                app_id: "org.starship.examples".to_owned()
+            })
+        );
+        assert_eq!(
+            out.pop_front(),
+            Some(DecodedCtlCmd::SetAppPid {
+                app_id: "org.starship.examples".to_owned(),
+                pid: 9876,
+            })
+        );
+        assert_eq!(
+            out.pop_front(),
+            Some(DecodedCtlCmd::DetachApp {
+                app_id: "org.starship.music".to_owned()
+            })
+        );
     }
 }

@@ -1,6 +1,6 @@
 # Starship
 
-Starship is a Rust-based automotive Linux prototype with separate cluster and infotainment machine profiles. This stage exercises process startup, Wayland placement, failure recovery, and vehicle telemetry. Each display zone runs an independent Wayland client.
+Starship is a Rust-based automotive Linux prototype with separate cluster and infotainment machine profiles. This stage exercises process startup, Wayland placement, failure recovery, vehicle telemetry, sandboxed app brokering, and real-protocol iPhone / GNSS connectivity. Each display zone runs an independent Wayland client.
 
 ## Run both machine profiles in containers
 
@@ -19,11 +19,11 @@ The Dockerfile builds two Debian slim runtime images. Each runs `starship-vehicl
 | Profile | Display clients |
 | --- | --- |
 | Cluster | Status bar placeholder and ProtoStar cluster visualizer |
-| Infotainment | Status bar, quick settings, and main content placeholders |
+| Infotainment | Status bar, quick settings, and main content (`starship-api-examples` / apps) |
 
 One Qt 6 Quick client supplies the placeholders so both profiles can verify placement and recovery while applets are rebuilt.
 
-These images exercise the userspace startup architecture. The `deploy/` directory provides systemd units, udev rules, and QEMU devtooling toward embedded Linux hardware bring-up.
+These images exercise the userspace startup architecture. The `deploy/` directory provides systemd units, OpenRC services, udev rules, and QEMU devtooling toward embedded Linux hardware bring-up.
 
 ### Cluster layout & speedometer design
 
@@ -34,7 +34,7 @@ The cluster visualizer (`starship-shell`, driven by `crates/starship-shell/qml/c
 
 ## QEMU VMs & live binary push
 
-For testing closer to production (real `/dev/ttyUSB0`, `virtio-gpu-gl` Venus/Zink GPU acceleration with DRM Weston display, `virtio-multitouch-pci`, OpenRC/systemd service lifecycle, and isolated UIDs) without rebuilding the image on every edit:
+For testing closer to production (real `/dev/ttyUSB0`, `virtio-gpu-gl` Venus/Zink GPU acceleration with DRM Weston display, `virtio-multitouch-pci`, OpenRC service lifecycle, isolated UIDs, and toggleable WAN networking) without rebuilding the image on every edit:
 
 1. Provision the Alpine Linux dev VM images (downloads and caches the Alpine cloud base image, cross-builds dynamic `x86_64-unknown-linux-musl` binaries against the Alpine Qt 6 sysroot, installs Weston DRM/Mesa/Vulkan Venus/`seatd`/`eudev`/Qt 6/SSH, OpenRC services from `deploy/openrc/`, and `deploy/udev/99-starship-protostar.rules`):
 
@@ -42,6 +42,8 @@ For testing closer to production (real `/dev/ttyUSB0`, `virtio-gpu-gl` Venus/Zin
    make setup-dev-cluster
    make setup-dev-infotainment
    ```
+
+   Network initialization is backgrounded (`loopback` stays in `boot`, `networking` runs in parallel `default`, and `starship-wan-net` manages Infotainment's SSH `mgmt0` static IP and `iphone_wan` DHCP asynchronously) so the UI boots first in under 5 seconds without waiting for DHCP.
 
 2. Launch one or both QEMU instances (each profile runs in its own VM with isolated disk, monitor socket, and SSH port—`2222` for `cluster`, `2223` for `infotainment`; automatically enables VirtIO-GPU `blob=on,venus=on` when `/dev/udmabuf` is accessible):
 
@@ -51,10 +53,11 @@ For testing closer to production (real `/dev/ttyUSB0`, `virtio-gpu-gl` Venus/Zin
    make both
    ```
 
-3. Attach the Qt 6 ProtoStar Bench directly to the `cluster` VM's virtual USB-serial chardev socket (`.protostar/qemu/protostar.sock` -> `/dev/ttyUSB0` inside the guest):
+3. Attach the host simulators to the running VMs:
 
    ```sh
-   make protostar   # or: make qemu-sim
+   make protostar   # Qt 6 ProtoStar Bench -> Cluster VM (.protostar/qemu/protostar.sock)
+   make iphone-sim  # Qt 6 iPhone Bench -> toggles Infotainment VM WAN via qemu-mon.sock
    ```
 
 4. Build and atomically push an updated binary over SSH (into the writable `/usr/local/bin` overlay) without rebooting:
@@ -62,18 +65,26 @@ For testing closer to production (real `/dev/ttyUSB0`, `virtio-gpu-gl` Venus/Zin
    ```sh
    make qemu-push BIN=starship-shell
    make qemu-push BIN=starshipd PROFILE=infotainment
+   make qemu-push BIN=starship-phoned PROFILE=infotainment
    make qemu-push BIN=starship-api-examples
    ```
 
    `starshipd` only enables its `dev-reload` Unix socket when built with `--features dev-reload` (enabled in dev VMs and when pushing `starshipd`). Production release builds omit `dev-reload`.
 
-   API Examples is the default infotainment app. Its push installs both the radio app and the dash widget. Binary pushes go to the running guest’s development overlay. To include the binaries and board-link settings in fresh boot images, run `make setup-dev-cluster` and `make setup-dev-infotainment`.
+   API Examples is the default infotainment app. Its push installs both the radio/connectivity app and the dash widget. Binary pushes go to the running guest’s development overlay. To include the binaries, OpenRC services, and board-link settings in fresh boot images, run `make setup-dev-cluster` and `make setup-dev-infotainment`.
 
-   Each VM has a dedicated virtual point-to-point car Ethernet interface (`board0`, QEMU `-netdev dgram` on `127.0.0.1:19400` ↔ `127.0.0.1:19401`, configured by `starship-board-net` to `10.42.0.1/24` on `cluster` and `10.42.0.2/24` on `infotainment`). `starshipd` (`tcp://10.42.0.1:9401`) and `starship-vehicled` (`tcp://10.42.0.1:9402`) communicate directly over this link with no host relay scripts or SSH tunnels, so `make cluster`, `make infotainment`, and `make both` can start in any order and automatically reconnect across disconnects or VM reboots. The development vehicle policy lets the radio read the filtered cluster feed. Live readings require the ProtoStar adapter or simulator.
+   Each VM has a dedicated virtual point-to-point car Ethernet interface (`board0`, QEMU `-netdev dgram` on `127.0.0.1:19400` ↔ `127.0.0.1:19401`, configured by `starship-board-net` to `10.42.0.1/24` on `cluster` and `10.42.0.2/24` on `infotainment`). `starshipd` (`tcp://10.42.0.1:9401`) and `starship-vehicled` (`tcp://10.42.0.1:9402`) communicate directly over this link with no host relay scripts or SSH tunnels, so `make cluster`, `make infotainment`, and `make both` can start in any order and automatically reconnect across disconnects or VM reboots. Infotainment also gets a dedicated toggleable WAN NIC (`iphone_wan`, MAC `52:54:00:42:00:22`, `10.0.3.0/24`) separate from SSH (`mgmt0`, `52:54:00:42:00:12`) and `board0`.
+
+## Architecture & protocol docs
+
+- [docs/CONNECTIVITY.md](docs/CONNECTIVITY.md) — Infotainment-only iPhone connectivity (wired USB tethering + `usbmuxd` companion app, BLE ANCS/BAS/CTS, A2DP/AVRCP via PipeWire/WirePlumber, unified GNSS/location, and `iphone-sim` / iPhone Bench).
+- [docs/APP_MODEL.md](docs/APP_MODEL.md) — App containerization (`libcontainer` + `starship-spawner`), capability manifests, unified broker, audio focus handoff, and Widevine roadmap.
+- [docs/STARTUP_ARCHITECTURE.md](docs/STARTUP_ARCHITECTURE.md) — Embedded automotive hardware targets, power/wake supervisor, backup camera, and fast-boot checklist.
+- [docs/ProtoStar.MD](docs/ProtoStar.MD) — ProtoStar 1.0 serial protocol, `#![no_std]` MCU crate (`crates/protostar-types`), and adapter guide.
 
 ## Attach the host-side ProtoStar simulator
 
-See [ProtoStar.MD](ProtoStar.MD) for the 1.0 serial protocol, `#![no_std]` MCU crate (`crates/protostar-types`), and adapter guide.
+See [docs/ProtoStar.MD](docs/ProtoStar.MD) for the 1.0 serial protocol, `#![no_std]` MCU crate (`crates/protostar-types`), and adapter guide.
 
 ### Run the Qt 6 bench visualizer (`protostar-bench`)
 
@@ -97,7 +108,7 @@ Set speed and RPM with their controls, and select the simulated driver door and 
 
 Use **Detach PTY** and **Attach PTY** to test a real terminal reopen in managed mode. To start the cluster receiver with the adapter absent, add `--start-detached` when launching `protostar-bench`. Use `--cluster` with `protostar-bench` to open the cluster window with prebuilt binaries, or `--both` to open both the cluster and infotainment windows together. The bench uses `.protostar/visualizer` by default (and still launches when invoked via `python3 scripts/protostar-sim.py serve --visualizer ...`). When pointing an existing cluster at this bench, pass `--vehicle-socket PATH` with an IPC socket that grants this Unix account read access and point the cluster at `.protostar/visualizer/device/adapter.tty`. For a container with a fixed device bind mount, use **Serial link up** to test recovery on the same PTY.
 
-### Run with the CLI
+### Run ProtoStar with the CLI
 
 Start the headless simulator on the Linux host. It creates a pseudo-terminal and waits for the cluster to open it and send a binary `HELLO`.
 
@@ -132,6 +143,28 @@ STARSHIP_PROTOSTAR_DEVICE="$PWD/.protostar/device/adapter.tty" ./scripts/start-s
 
 After building the workspace binaries, `./scripts/test-protostar.sh` verifies startup without the adapter, partial reads, live updates, signal staleness, source loss, packet recovery, and reattach.
 
+## Attach the host-side iPhone & GNSS simulator (`iphone-sim` / iPhone Bench)
+
+Following the same zero-in-daemon-mocks philosophy as ProtoStar, `starship-phoned` speaks **100% real wire protocols** while the external host-only `crates/iphone-sim` crate simulates an iPhone and USB GNSS receiver over real kernel/IPC interfaces:
+
+- **NMEA 0183 GNSS PTY** (`.iphone-sim/gnss.tty`) emitting checksummed `$GNGGA` + `$GNRMC` fixes at 2 Hz
+- **`usbmuxd` v1 binary/plist + Starship iOS Companion TCP tunnel** (`.iphone-sim/usbmuxd.sock`, port `49401`) for map destination handoffs and Face ID auth handoffs
+- **BlueZ `org.bluez` D-Bus** over a private unprivileged `dbus-daemon` (`.iphone-sim/bluez.bus`) implementing Apple ANCS (with 20-byte BLE ATT MTU fragmentation), BLE BAS (`0x2A19`), BLE CTS (`0x2A2B`), and AVRCP `MediaPlayer1`
+- **Real Internet / USB Tether gating (`NET`)**:
+  - **Local desktop**: install `passt` (`pasta`, recommended) or `slirp4netns`; `scripts/start-starship.sh` automatically isolates local Infotainment in an unprivileged user+net namespace (`unshare --user --map-current-user --keep-caps --net`) and `iphone-sim` attaches/detaches `tap0` + `0.0.0.0/0` without touching your host Wi-Fi.
+  - **QEMU Infotainment VM**: `iphone-sim` watches `.protostar/qemu/infotainment/qemu-mon.sock` and issues real `set_link iphone_wan on|off` HMP commands while keeping SSH (`mgmt0`) and Cluster (`board0`) online.
+
+`make local-infotainment` and `make local-both` automatically point `starship-phoned` at `./.iphone-sim` by default (pass `STARSHIP_HOST_PHONE=1` to bind to your Linux host's real BlueZ/`usbmuxd`/`/dev/ttyACM0` instead):
+
+```sh
+make iphone-sim                 # Launch the native Qt 6 iPhone Bench GUI
+make local-infotainment-iphone  # Launch local Infotainment + iPhone Bench together
+make local-both-iphone          # Launch Cluster + Infotainment + iPhone Bench together
+make iphone-sim-headless        # Run iphone-sim headlessly (for SSH / scripts)
+```
+
+See [crates/iphone-sim/README.md](crates/iphone-sim/README.md) and [docs/CONNECTIVITY.md](docs/CONNECTIVITY.md) for CLI controls (`status`, `plug`, `unplug`, `internet on|off`, `notify`, `send-map`, `battery`, `auth`, `media`, `gps`) and wire inspector details.
+
 ## Run locally
 
 With Rust, Wayland, xkbcommon, and Qt 6 development libraries (`Qt6Quick`, `Qt6Widgets`, `moc`), use the launcher to build the selected profiles and start them in one foreground session.
@@ -139,10 +172,13 @@ With Rust, Wayland, xkbcommon, and Qt 6 development libraries (`Qt6Quick`, `Qt6W
 | Command | Display |
 | --- | --- |
 | `make local-cluster` or `./scripts/start-starship.sh cluster` | Cluster window |
-| `make local-infotainment` or `./scripts/start-starship.sh infotainment` | Infotainment window |
+| `make local-infotainment` or `./scripts/start-starship.sh infotainment` | Infotainment window (auto-binds to `./.iphone-sim` when running) |
+| `make local-infotainment-iphone` | Infotainment window + Qt 6 iPhone Bench GUI |
 | `make local-both` or `./scripts/start-starship.sh both` | Separate, movable windows for cluster and infotainment |
+| `make local-both-iphone` | Cluster + infotainment windows + Qt 6 iPhone Bench GUI |
 | `make local-protostar` | Local cluster window + Qt 6 ProtoStar Bench |
 | `make local-both-protostar` | Local cluster + infotainment windows + Qt 6 ProtoStar Bench |
+| `make iphone-sim` / `make iphone-sim-headless` | Standalone Qt 6 iPhone Bench GUI / headless server |
 | `make headless` or `./scripts/start-starship.sh --headless` | Both profiles render offscreen |
 
 Desktop modes use your desktop session (for local non-isolated infotainment runs, `start-starship.sh` also sets `STARSHIP_API_EXAMPLES_QML` so `crates/starship-api-examples/qml/api_examples.qml` hot-reloads on save). Add `--headless` after a profile to render that selection offscreen, for example `./scripts/start-starship.sh cluster --headless`. Offscreen modes use private Weston displays and Mesa software rendering and require Weston's headless GL backend and kiosk shell. Press Ctrl+C to stop the session. Closing either window in desktop dual mode also stops the session.
@@ -155,7 +191,7 @@ Use `make build` to build the workspace without launching it. Run `./scripts/tes
 
 `starshipd` parents the compositor and its applets. An applet connects to the Wayland socket for its assigned zone. The compositor reports the applet PID after presenting its first frame, so a replacement has to present a frame of its own. `starshipd` retries a failed applet up to three attempts, with increasing delay and a reset after 30 seconds of stable presentation. Once it exhausts the retries, the compositor highlights the affected zone in red and reports the applet and failure in its log and window title. Its other applets continue running.
 
-`starship-vehicled` runs independently of `starshipd` (managed by systemd on the target or alongside `starshipd` by the local/container launcher). `starshipd` optionally monitors `STARSHIP_VEHICLE_SYSTEMD_UNIT` status via `systemctl`, without spawning or restarting it. Both profiles run their own `starship-vehicled` role: the cluster owns the ProtoStar connection and exports a filtered state feed when a board link is configured; infotainment serves its own permission-checked view of that feed. The default containers boot independently. See the [vehicle service guide](crates/starship-vehicled/README.md) for socket setup, policies, and the two-role bench test.
+`starship-vehicled` runs independently of `starshipd` (managed by OpenRC/systemd on the target or alongside `starshipd` by the local/container launcher). `starshipd` optionally monitors `STARSHIP_VEHICLE_SYSTEMD_UNIT` / `STARSHIP_VEHICLE_OPENRC_SERVICE` status without spawning or restarting it. Both profiles run their own `starship-vehicled` role: the cluster owns the ProtoStar connection and exports a filtered state feed when a board link is configured; infotainment serves its own permission-checked view of that feed. `starship-phoned` runs **exclusively on infotainment**, serving `phone.sock` and `location.sock` to `starshipd`'s capability-enforcing `AppBroker` (sandboxed apps never see ambient phone/location sockets). See the [vehicle service guide](crates/starship-vehicled/README.md) and [connectivity guide](docs/CONNECTIVITY.md) for details.
 
 Isolated launches enable `STARSHIP_ISOLATE_USERS=1`. Compose limits the root processes' capabilities to the ones needed to assign identities, manage runtime files, and stop children. The display services and applets run without those capabilities.
 
@@ -167,10 +203,20 @@ Isolated launches enable `STARSHIP_ISOLATE_USERS=1`. Compose limits the root pro
 | Cluster visualizer | `10003` |
 | Weston and Starship compositor | `10004` |
 | Infotainment Vehicled | `10005` |
+| Infotainment UI | `10007` |
+| Infotainment Phoned (`starship-phoned`) | `10008` |
 
-The cluster UI, infotainment UI, and vehicle daemons use vehicle-client GID `10006`. The local vehicle socket uses mode `0660`, and `starship-vehicled` checks the peer UID for each grant. The container's cluster policy grants UID `10003` speed, driver-door status, and adapter details. The QEMU infotainment policy grants UID `10007` read access to the filtered board feed. The default infotainment container grants no local vehicle access. Local desktop runs use the existing single-account bench configuration.
+The cluster UI, infotainment UI, and vehicle daemons use vehicle-client GID `10006`; `starship-phoned` uses `starship-phone-clients` GID `10009`. The local vehicle and phone sockets use mode `0660`, and daemons/brokers enforce per-UID and per-manifest capability grants.
 
 On Linux, run `STARSHIP_ISOLATE_USERS=1 ./scripts/test-startup.sh /path/to/bin` as root with Weston installed to exercise mixed-UID startup and verify socket access. The binaries and their parent directories must be accessible to the service accounts.
+
+## Roadmap / What's Next
+
+- **Maps & Navigation (`org.starship.maps` + Mapbox):** Build the first-party Mapbox-backed Starship Maps infotainment app consuming `location.read` + `navigation.handoff` over `AppBroker` (and live offline/online handling via iPhone Bench's Internet toggle), plus wire `network.internet` container networking in `starshipd`'s OCI runtime (`crates/starshipd/src/oci.rs`).
+- **Physical iPhone & Audio Hardware Bring-Up:** Enable `ipheth`, `usbmuxd`, `bluez`, `pipewire`, and `wireplumber` in the Alpine infotainment image to validate live A2DP audio playback, ANCS, BAS/CTS, AVRCP, and USB tethering against a physical iPhone.
+- **First-Party Swift iOS Companion App:** Build the Swift companion app (Share Extension / map URL handoff over `usbmuxd` port `49401`, `ASWebAuthenticationSession` + Face ID auth handoff, and pairing/encryption).
+- **Physical USB GNSS Receiver:** Plug in a u-blox M8/M10 USB dongle on `/dev/ttyACM0` (zero `starship-phoned` changes required).
+- **Android Connectivity (Later):** Extend `starship-phoned` for Android USB tethering (`rndis_host` / `cdc_ncm`) and companion handoffs once iOS bring-up is complete.
 
 ## License
 

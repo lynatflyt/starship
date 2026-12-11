@@ -60,7 +60,7 @@ BIN_PKGS=(-p starship-compositor -p starship-placeholder -p starship-vehicled)
 if [ "${PROFILE}" = "cluster" ]; then
     BIN_PKGS+=(-p starship-shell)
 else
-    BIN_PKGS+=(-p starship-api-examples)
+    BIN_PKGS+=(-p starship-api-examples -p starship-phoned)
 fi
 ./scripts/build-alpine-musl.sh "${CARGO_PROFILE_ARGS[@]}" "${BIN_PKGS[@]}"
 ./scripts/build-alpine-musl.sh "${CARGO_PROFILE_ARGS[@]}" -p starshipd --features dev-reload
@@ -110,7 +110,14 @@ if [ "${PROFILE}" = "cluster" ]; then
 else
     cp "${MUSL_BIN_DIR}/starship-api-examples" "${STAGE}/usr/local/bin/starship-api-examples"
     cp "${MUSL_BIN_DIR}/starship-example-widget" "${STAGE}/usr/local/bin/starship-example-widget"
+    cp "${MUSL_BIN_DIR}/starship-phoned" "${STAGE}/usr/local/bin/starship-phoned"
+    cp "deploy/openrc/starship-phoned" "${STAGE}/etc/init.d/starship-phoned"
+    cp "deploy/openrc/starship-wan-net" "${STAGE}/etc/init.d/starship-wan-net"
+    cp "deploy/openrc/starship-wan-watch" "${STAGE}/usr/local/bin/starship-wan-watch"
     cp "config/qemu-infotainment-vehicle-policy.json" "${STAGE}/etc/starship/vehicle-policy.json"
+    mkdir -p "${STAGE}/etc/starship/apps/org.starship.examples"
+    cp "crates/starship-api-examples/manifest.json" "${STAGE}/etc/starship/apps/org.starship.examples/manifest.json"
+    chmod 0644 "${STAGE}/etc/starship/apps/org.starship.examples/manifest.json"
 fi
 chmod 0755 "${STAGE}/usr/local/bin/"*
 
@@ -158,10 +165,25 @@ STARSHIP_VEHICLE_LOCAL_SOCKET="/run/starship-vehicle/vehicle.sock"
 STARSHIP_VEHICLE_POLICY="/etc/starship/vehicle-policy.json"
 STARSHIP_VEHICLE_BOARD_SOCKET="tcp://10.42.0.1:9402"
 EOF
+    cat > "${STAGE}/etc/conf.d/starship-wan-net" <<'EOF'
+STARSHIP_MGMT_MAC="52:54:00:42:00:12"
+STARSHIP_WAN_MAC="52:54:00:42:00:22"
+EOF
+    cat > "${STAGE}/etc/conf.d/starship-phoned" <<'EOF'
+STARSHIP_PHONED_USER="starship-phoned"
+STARSHIP_PHONE_LOCAL_SOCKET="/run/starship-phone/phone.sock"
+STARSHIP_LOCATION_LOCAL_SOCKET="/run/starship-phone/location.sock"
+STARSHIP_MAPS_APP_ID="org.starship.maps"
+STARSHIP_GNSS_DEVICE="/dev/ttyACM0"
+USBMUXD_SOCKET_ADDRESS="/var/run/usbmuxd"
+STARSHIP_TETHER_MAC="52:54:00:42:00:22"
+EOF
     cat > "${STAGE}/etc/conf.d/starshipd" <<'EOF'
 STARSHIP_PROFILE="infotainment"
 STARSHIP_DISPLAY_FLAG="--drm"
 STARSHIP_VEHICLE_LOCAL_SOCKET="/run/starship-vehicle/vehicle.sock"
+STARSHIP_PHONE_LOCAL_SOCKET="/run/starship-phone/phone.sock"
+STARSHIP_LOCATION_LOCAL_SOCKET="/run/starship-phone/location.sock"
 STARSHIP_WIDGET_BOARD_SOCKET="tcp://10.42.0.1:9401"
 export MESA_LOADER_DRIVER_OVERRIDE="zink"
 export GALLIUM_DRIVER="zink"
@@ -299,6 +321,9 @@ ensure_user 10003 10003 starship-cluster-ui starship-cluster-ui
 ensure_user 10004 10004 starship-display starship-display
 ensure_user 10005 10005 starship-infotainment-vehicled starship-infotainment-vehicled
 ensure_user 10007 10007 starship-infotainment-ui starship-infotainment-ui
+ensure_group 10009 starship-phone-clients
+ensure_user 10008 10008 starship-phoned starship-phoned
+addgroup starship-phoned starship-phone-clients 2>/dev/null || true
 addgroup starship-cluster-vehicled starship-vehicle-clients 2>/dev/null || true
 addgroup starship-cluster-ui starship-vehicle-clients 2>/dev/null || true
 addgroup starship-infotainment-vehicled starship-vehicle-clients 2>/dev/null || true
@@ -350,11 +375,29 @@ rc-update del cloud-getty boot 2>/dev/null || true
 rc-update del acpid boot 2>/dev/null || true
 rc-update del swap boot 2>/dev/null || true
 
+# Never block boot->default UI bring-up waiting for DHCP: keep loopback in boot,
+# move networking to parallel default, and let starship-wan-net manage infotainment NICs asynchronously.
+rc-update add loopback boot 2>/dev/null || true
+rc-update del networking boot 2>/dev/null || true
+rc-update add networking default 2>/dev/null || true
+if [ "${PROFILE}" = "infotainment" ]; then
+    cat > /etc/network/interfaces <<'IFACES'
+auto lo
+iface lo inet loopback
+IFACES
+elif [ -f /etc/network/interfaces ] && grep -q "iface eth0 inet dhcp" /etc/network/interfaces && ! grep -q "udhcpc_opts" /etc/network/interfaces; then
+    sed -i "/iface eth0 inet dhcp/a\    udhcpc_opts -b -t 2 -T 1" /etc/network/interfaces
+fi
+
 rc-update add seatd default
 rc-update add sshd default
 rc-update add starship-board-net default
 rc-update add starship-dev-overlay default
 rc-update add starship-vehicled default
+if [ "${PROFILE}" = "infotainment" ]; then
+    rc-update add starship-wan-net default
+    rc-update add starship-phoned default
+fi
 rc-update add starshipd default
 
 for svc in cloud-init-hotplugd cloud-init cloud-config cloud-final chronyd local; do

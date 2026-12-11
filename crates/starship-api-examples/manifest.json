@@ -1,0 +1,67 @@
+{
+  "manifest_version": 1,
+  "app_id": "org.starship.examples",
+  "name": "API Examples",
+  "version": "0.1.0",
+  "entrypoint": [
+    "/app/bin/starship-api-examples"
+  ],
+  "ui": {
+    "surface": "main_content",
+    "cluster_widget": "/app/bin/starship-example-widget"
+  },
+  "capabilities": [
+    {
+      "capability": "ui.main",
+      "reason": "Renders the Infotainment Developer API Showcase inside the MainContent compositor zone."
+    },
+    {
+      "capability": "gpu.render",
+      "reason": "Renders Qt 6 Quick developer showcase surfaces over Wayland."
+    },
+    {
+      "capability": "cluster.widget",
+      "reason": "Launches and streams the sandboxed companion cluster widget over the brokered widget_ipc channel."
+    },
+    {
+      "capability": "vehicle.read:*",
+      "reason": "Inspects policy-projected live vehicle signals in the Vehicle Data API showcase."
+    },
+    {
+      "capability": "vehicle.command:set_cabin_temperature",
+      "reason": "Demonstrates an explicit cabin climate actuation command gated by vehicled policy."
+    },
+    {
+      "capability": "audio.playback:media",
+      "reason": "Demonstrates exclusive media audio focus lease acquisition and clean FocusRevoking handoff."
+    },
+    {
+      "capability": "audio.playback:navigation",
+      "reason": "Demonstrates navigation guidance audio preemption and lease state recovery."
+    },
+    {
+      "capability": "phone.state",
+      "reason": "Inspects mock iPhone connection state, ANCS notifications, and AVRCP media controls in the Phone & Location showcase."
+    },
+    {
+      "capability": "location.read",
+      "reason": "Displays simulated GNSS/location telemetry over the brokered location_ipc channel."
+    },
+    {
+      "capability": "companion.auth",
+      "reason": "Demonstrates app-scoped OAuth token handoff from the paired iPhone companion app."
+    },
+    {
+      "capability": "navigation.handoff",
+      "reason": "Demonstrates receiving companion map handoff destinations in the developer showcase."
+    }
+  ],
+  "resources": {
+    "memory_max_mb": 512,
+    "memory_high_mb": 384,
+    "pids_max": 64,
+    "cpu_weight_fg": 100,
+    "cpu_weight_bg": 20,
+    "gpu_resident_max_mb": 128
+  }
+}

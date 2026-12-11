@@ -1,16 +1,36 @@
+mod broker;
 #[cfg(feature = "dev-reload")]
 mod dev_reload;
 mod identity;
+mod oci;
+mod runtime;
+mod spawner;
 mod widget;
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
-use starship_common::launch::{AppletRole, READY_FILE};
-use starship_protocol::widget_ipc::{WIDGET_BOARD_SOCKET, WIDGET_HOST_SOCKET};
+use starship_common::{
+    launch::{AppletRole, READY_FILE, WIDGET_CTL_SOCKET},
+    widget_ctl::{
+        encode_app_ctl_cmd, encode_app_pid_cmd, send_with_fds, socketpair_seqpacket,
+        socketpair_stream, CompositorCtlCmd,
+    },
+};
+use starship_protocol::{
+    app_broker::LifecycleState,
+    app_manifest::AppManifest,
+    widget_ipc::{WIDGET_BOARD_SOCKET, WIDGET_HOST_SOCKET},
+};
 use std::{
-    env, fs, io,
-    os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt},
+    env, fs,
+    io::{self, Read},
+    os::fd::AsRawFd,
+    os::unix::{
+        fs::{chown, DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt},
+        net::UnixStream,
+    },
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus},
+    sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::signal::unix::{signal, SignalKind};
@@ -21,6 +41,8 @@ const START_TIMEOUT: Duration = Duration::from_secs(15);
 const STABLE_TIME: Duration = Duration::from_secs(30);
 const MAX_ATTEMPTS: u32 = 3;
 const DEFAULT_ISOLATED_VEHICLE_SOCKET: &str = "/run/starship-vehicle/vehicle.sock";
+const DEFAULT_ISOLATED_PHONE_SOCKET: &str = "/run/starship-phone/phone.sock";
+const DEFAULT_ISOLATED_LOCATION_SOCKET: &str = "/run/starship-phone/location.sock";
 const CLUSTER_WIDGET_STATE_SOCKET: &str = "cluster-widget-state.sock";
 const SYSTEMD_POLL_INTERVAL: Duration = Duration::from_secs(5);
 const USAGE: &str = "usage: starshipd cluster|infotainment|both [--headless|--drm]
@@ -84,10 +106,55 @@ impl Drop for ManagedChild {
     }
 }
 
+enum AppletProcess {
+    Managed(ManagedChild),
+    Containerized {
+        handle: runtime::AppProcessHandle,
+        app_id: String,
+    },
+}
+
+impl AppletProcess {
+    fn pid(&self) -> u32 {
+        match self {
+            Self::Managed(child) => child.child.id(),
+            Self::Containerized { handle, .. } => handle.pid(),
+        }
+    }
+
+    #[cfg_attr(not(feature = "dev-reload"), allow(dead_code))]
+    fn set_graceful_shutdown(&mut self, graceful: bool) {
+        match self {
+            Self::Managed(child) => child.graceful_shutdown = graceful,
+            Self::Containerized { handle, .. } => handle.set_graceful_shutdown(graceful),
+        }
+    }
+
+    fn poll_exit(&mut self) -> Result<Option<String>> {
+        match self {
+            Self::Managed(child) => Ok(child
+                .child
+                .try_wait()?
+                .map(|status| format!("exited with {status}"))),
+            Self::Containerized { handle, .. } => Ok(handle
+                .try_wait()?
+                .map(|status| format!("exited with {status}"))),
+        }
+    }
+}
+
 struct RunningApplet {
-    child: ManagedChild,
+    process: AppletProcess,
     started: Instant,
     presented: Option<Instant>,
+}
+
+struct InfotainmentSandbox<'a> {
+    app_runtime_root: &'a Path,
+    backend: &'a Arc<dyn runtime::RuntimeBackend>,
+    broker: &'a broker::AppBroker,
+    spawner: &'a spawner::SpawnerClient,
+    compositor_ctl: &'a mut Option<UnixStream>,
 }
 
 struct Applet {
@@ -127,12 +194,22 @@ impl Applet {
     }
 
     #[cfg(feature = "dev-reload")]
-    fn reload(&mut self, runtime: &Path) -> Result<()> {
+    fn reload(
+        &mut self,
+        display_runtime: &Path,
+        mut sandbox: Option<&mut InfotainmentSandbox<'_>>,
+    ) -> Result<()> {
         if let Some(mut app) = self.running.take() {
-            app.child.graceful_shutdown = true;
+            if let AppletProcess::Containerized { ref app_id, .. } = app.process {
+                if let Some(sb) = sandbox {
+                    sb.broker.detach_app(app_id);
+                    send_compositor_app_cmd(sb.compositor_ctl, CompositorCtlCmd::DetachApp, app_id);
+                }
+            }
+            app.process.set_graceful_shutdown(true);
         }
-        remove_if_present(&self.role.presented(runtime))?;
-        remove_if_present(&self.role.failure(runtime))?;
+        remove_if_present(&self.role.presented(display_runtime))?;
+        remove_if_present(&self.role.failure(display_runtime))?;
         self.attempts = 0;
         self.failed = false;
         self.retry_at = Instant::now();
@@ -140,20 +217,23 @@ impl Applet {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn poll(
         &mut self,
-        runtime: &Path,
+        display_runtime: &Path,
         bin_dir: &Path,
         vehicle_socket: &Path,
         widget_host_socket: Option<&Path>,
         widget_state_socket: Option<&Path>,
         display_mode: DisplayMode,
+        isolate: bool,
+        sandbox: Option<&mut InfotainmentSandbox<'_>>,
     ) -> Result<()> {
         let now = Instant::now();
         if let Some(app) = self.running.as_mut() {
-            let pid = app.child.child.id();
+            let pid = app.process.pid();
             if app.presented.is_none()
-                && fs::read_to_string(self.role.presented(runtime))
+                && fs::read_to_string(self.role.presented(display_runtime))
                     .is_ok_and(|value| value.trim().parse::<u32>() == Ok(pid))
             {
                 app.presented = Some(now);
@@ -169,8 +249,8 @@ impl Applet {
             {
                 self.attempts = 1;
             }
-            let failure = match app.child.child.try_wait()? {
-                Some(status) => Some(format!("exited with {status}")),
+            let failure = match app.process.poll_exit()? {
+                Some(reason) => Some(reason),
                 None if app.presented.is_none()
                     && now.duration_since(app.started) >= START_TIMEOUT =>
                 {
@@ -179,15 +259,29 @@ impl Applet {
                 None => None,
             };
             if let Some(reason) = failure {
-                self.record_failure(runtime, reason)?;
+                self.record_failure(display_runtime, reason, sandbox)?;
             }
         } else if !self.failed && now >= self.retry_at {
-            remove_if_present(&self.role.presented(runtime))?;
+            remove_if_present(&self.role.presented(display_runtime))?;
             self.attempts += 1;
+
+            if self.role == AppletRole::MainContent {
+                if let Some(sb) = sandbox {
+                    return self.launch_infotainment_sandboxed(
+                        display_runtime,
+                        bin_dir,
+                        display_mode,
+                        isolate,
+                        sb,
+                        now,
+                    );
+                }
+            }
+
             let mut command = Command::new(bin_dir.join(self.binary));
             command
                 .args(self.label)
-                .env("XDG_RUNTIME_DIR", runtime)
+                .env("XDG_RUNTIME_DIR", display_runtime)
                 .env("WAYLAND_DISPLAY", self.role.name())
                 .env("QT_QPA_PLATFORM", "wayland")
                 .env("QT_WAYLAND_DISABLE_WINDOWDECORATION", "1")
@@ -198,6 +292,8 @@ impl Applet {
                 .env_remove("STARSHIP_WIDGET_BOARD_SOCKET")
                 .env_remove("STARSHIP_VEHICLE_POLICY")
                 .env_remove("STARSHIP_VEHICLE_BENCH")
+                .env_remove("STARSHIP_PHONE_LOCAL_SOCKET")
+                .env_remove("STARSHIP_LOCATION_LOCAL_SOCKET")
                 .env_remove("DBUS_SESSION_BUS_ADDRESS")
                 .env_remove("DBUS_SYSTEM_BUS_ADDRESS");
             if let Some(host_sock) =
@@ -220,8 +316,8 @@ impl Applet {
                     .env("QSG_RHI_BACKEND", "software");
             }
             if let Some(uid) = self.uid {
-                let display = runtime.join(self.role.name());
-                let app_runtime = runtime.with_file_name(self.role.name());
+                let display = display_runtime.join(self.role.name());
+                let app_runtime = display_runtime.with_file_name(self.role.name());
                 identity::launch(&mut command, uid, identity::applet_gid(uid));
                 command
                     .env("XDG_RUNTIME_DIR", app_runtime)
@@ -243,20 +339,172 @@ impl Applet {
                         self.attempts
                     );
                     self.running = Some(RunningApplet {
-                        child,
+                        process: AppletProcess::Managed(child),
                         started: now,
                         presented: None,
                     });
                 }
-                Err(error) => self.record_failure(runtime, format!("could not start: {error}"))?,
+                Err(error) => {
+                    self.record_failure(display_runtime, format!("could not start: {error}"), None)?
+                }
             }
         }
         Ok(())
     }
 
-    fn record_failure(&mut self, runtime: &Path, reason: String) -> Result<()> {
-        self.running = None;
-        remove_if_present(&self.role.presented(runtime))?;
+    fn launch_infotainment_sandboxed(
+        &mut self,
+        display_runtime: &Path,
+        bin_dir: &Path,
+        display_mode: DisplayMode,
+        isolate: bool,
+        sb: &mut InfotainmentSandbox<'_>,
+        now: Instant,
+    ) -> Result<()> {
+        let launch_res: Result<(String, runtime::AppProcessHandle)> = (|| {
+            let source_manifest_path = resolve_infotainment_manifest_path(bin_dir)?;
+            let manifest_bytes = fs::read(&source_manifest_path)
+                .with_context(|| format!("read app manifest {}", source_manifest_path.display()))?;
+            let manifest = AppManifest::parse_json(&manifest_bytes).with_context(|| {
+                format!("validate app manifest {}", source_manifest_path.display())
+            })?;
+            let app_id = manifest.app_id.clone();
+
+            let data_dir = sb.app_runtime_root.join("app-data").join(&app_id);
+            fs::create_dir_all(&data_dir).context("create app data dir")?;
+            let uid = self.uid;
+            let gid = uid.map(identity::applet_gid);
+            if isolate {
+                if let (Some(u), Some(g)) = (uid, gid) {
+                    chown(&data_dir, Some(u), Some(g))?;
+                    fs::set_permissions(&data_dir, fs::Permissions::from_mode(0o700))?;
+                }
+            }
+
+            // Copy validated manifest into data_dir so UID 10007 can always read it under isolation.
+            let runtime_manifest_path = data_dir.join("manifest.json");
+            fs::write(&runtime_manifest_path, &manifest_bytes)
+                .context("write runtime manifest copy")?;
+            if isolate {
+                if let (Some(u), Some(g)) = (uid, gid) {
+                    chown(&runtime_manifest_path, Some(u), Some(g))?;
+                    fs::set_permissions(&runtime_manifest_path, fs::Permissions::from_mode(0o644))?;
+                }
+            }
+
+            let app_bundle_dir = if let Some(bundle_root) =
+                find_prepackaged_bundle(&source_manifest_path, self.binary)
+            {
+                bundle_root
+            } else {
+                stage_bundle_dir(
+                    sb.app_runtime_root,
+                    &app_id,
+                    &manifest_bytes,
+                    bin_dir,
+                    self.binary,
+                )?
+            };
+
+            let (comp_wl_fd, app_wl_fd) =
+                socketpair_stream().context("allocate compositor Wayland socketpair")?;
+            let (broker_host_fd, app_broker_fd) =
+                socketpair_seqpacket().context("allocate AppBroker SEQPACKET pair")?;
+
+            if sb.compositor_ctl.is_none() {
+                bail!("compositor widget-ctl socket not connected");
+            }
+
+            let instance_id = format!("{}-{}", app_id.replace('.', "-"), std::process::id());
+            let spec = runtime::AppLaunchSpec {
+                instance_id: instance_id.clone(),
+                manifest: manifest.clone(),
+                manifest_path: runtime_manifest_path,
+                binary_override: Some(bin_dir.join(self.binary)),
+                app_bundle_dir,
+                data_dir,
+                wayland_fd: app_wl_fd,
+                broker_fd: app_broker_fd,
+                headless: display_mode == DisplayMode::Headless,
+                isolate,
+                uid,
+                gid,
+            };
+
+            let handle = sb.backend.launch(spec)?;
+            let pid_wire = encode_app_pid_cmd(&app_id, handle.pid())?;
+            let attach_wire = encode_app_ctl_cmd(CompositorCtlCmd::AttachApp, &app_id)?;
+            let active_wire = encode_app_ctl_cmd(CompositorCtlCmd::SetActiveApp, &app_id)?;
+            if let Some(ctl_stream) = sb.compositor_ctl.as_ref() {
+                send_with_fds(
+                    ctl_stream.as_raw_fd(),
+                    &attach_wire,
+                    &[comp_wl_fd.as_raw_fd()],
+                )
+                .context("send AttachApp to compositor")?;
+                send_with_fds(ctl_stream.as_raw_fd(), &pid_wire, &[])
+                    .context("send SetAppPid to compositor")?;
+                send_with_fds(ctl_stream.as_raw_fd(), &active_wire, &[])
+                    .context("send SetActiveApp to compositor")?;
+            }
+            drop(comp_wl_fd);
+            let container_ref = if sb.backend.mode() == runtime::SandboxMode::Libcontainer {
+                Some((instance_id, sb.spawner.clone()))
+            } else {
+                None
+            };
+            sb.broker.attach_app(
+                manifest,
+                LifecycleState::Foreground,
+                broker_host_fd,
+                container_ref,
+            )?;
+            Ok((app_id, handle))
+        })();
+
+        match launch_res {
+            Ok((app_id, handle)) => {
+                eprintln!(
+                    "Started {} ({}) in {} [{}], pid {} (attempt {})",
+                    self.binary,
+                    app_id,
+                    self.role.name(),
+                    sb.backend.mode().as_str(),
+                    handle.pid(),
+                    self.attempts
+                );
+                self.running = Some(RunningApplet {
+                    process: AppletProcess::Containerized { handle, app_id },
+                    started: now,
+                    presented: None,
+                });
+            }
+            Err(error) => {
+                self.record_failure(
+                    display_runtime,
+                    format!("could not start: {error:#}"),
+                    Some(sb),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn record_failure(
+        &mut self,
+        display_runtime: &Path,
+        reason: String,
+        mut sandbox: Option<&mut InfotainmentSandbox<'_>>,
+    ) -> Result<()> {
+        if let Some(app) = self.running.take() {
+            if let AppletProcess::Containerized { ref app_id, .. } = app.process {
+                if let Some(sb) = sandbox.as_deref_mut() {
+                    sb.broker.detach_app(app_id);
+                    send_compositor_app_cmd(sb.compositor_ctl, CompositorCtlCmd::DetachApp, app_id);
+                }
+            }
+        }
+        remove_if_present(&self.role.presented(display_runtime))?;
         eprintln!("{} ({}) {reason}", self.binary, self.role.name());
         if self.attempts >= MAX_ATTEMPTS {
             self.failed = true;
@@ -264,13 +512,109 @@ impl Applet {
                 "{} failed after {} attempts: {reason}",
                 self.binary, self.attempts
             );
-            fs::write(self.role.failure(runtime), &message)?;
+            fs::write(self.role.failure(display_runtime), &message)?;
             eprintln!("{message}");
         } else {
             self.retry_at = Instant::now() + Duration::from_secs(u64::from(self.attempts));
         }
         Ok(())
     }
+}
+
+fn send_compositor_app_cmd(
+    ctl_stream: &mut Option<UnixStream>,
+    cmd: CompositorCtlCmd,
+    app_id: &str,
+) {
+    let Some(stream) = ctl_stream.as_ref() else {
+        return;
+    };
+    if let Ok(wire) = encode_app_ctl_cmd(cmd, app_id) {
+        let _ = send_with_fds(stream.as_raw_fd(), &wire, &[]);
+    }
+}
+
+fn drain_compositor_ctl_events(ctl_stream: &mut Option<UnixStream>) {
+    let Some(stream) = ctl_stream.as_mut() else {
+        return;
+    };
+    let mut buf = [0u8; 256];
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => {
+                *ctl_stream = None;
+                break;
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+            Err(_) => {
+                *ctl_stream = None;
+                break;
+            }
+        }
+    }
+}
+
+fn resolve_infotainment_manifest_path(bin_dir: &Path) -> Result<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(explicit) = env::var_os("STARSHIP_INFOTAINMENT_APP_MANIFEST") {
+        candidates.push(PathBuf::from(explicit));
+    }
+    candidates.push(bin_dir.join("starship-api-examples.manifest.json"));
+    candidates.push(PathBuf::from(
+        "/etc/starship/apps/org.starship.examples/manifest.json",
+    ));
+    candidates.push(PathBuf::from(
+        "/var/lib/starship/apps/org.starship.examples/manifest.json",
+    ));
+    candidates.push(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../starship-api-examples/manifest.json"),
+    );
+
+    for path in &candidates {
+        if path.is_file() {
+            return Ok(path.clone());
+        }
+    }
+    bail!(
+        "could not locate infotainment app manifest.json (checked {})",
+        candidates
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+}
+
+fn find_prepackaged_bundle(manifest_path: &Path, binary: &str) -> Option<PathBuf> {
+    let parent = manifest_path.parent()?;
+    if parent.join("bin").join(binary).is_file() {
+        Some(parent.to_path_buf())
+    } else {
+        None
+    }
+}
+
+fn stage_bundle_dir(
+    app_runtime_root: &Path,
+    app_id: &str,
+    manifest_bytes: &[u8],
+    bin_dir: &Path,
+    main_binary: &str,
+) -> Result<PathBuf> {
+    let bundle_dir = app_runtime_root.join("bundles").join(app_id);
+    let bin_out = bundle_dir.join("bin");
+    fs::create_dir_all(&bin_out).context("create staged bundle bin dir")?;
+    fs::write(bundle_dir.join("manifest.json"), manifest_bytes)
+        .context("write staged bundle manifest.json")?;
+    for name in [main_binary, "starship-example-widget"] {
+        let src = bin_dir.join(name);
+        let dst = bin_out.join(name);
+        if src.is_file() && !dst.exists() {
+            let _ = fs::copy(&src, &dst);
+        }
+    }
+    Ok(bundle_dir)
 }
 
 fn remove_if_present(path: &Path) -> io::Result<()> {
@@ -374,6 +718,7 @@ async fn run(
     ready_file: &Path,
     profile: &str,
     options: LaunchOptions<'_>,
+    spawner: &spawner::SpawnerClient,
     #[cfg(feature = "dev-reload")] mut reload_rx: Option<broadcast::Receiver<String>>,
 ) -> Result<()> {
     let mut applets = applets(profile)?;
@@ -395,6 +740,20 @@ async fn run(
         PathBuf::from(DEFAULT_ISOLATED_VEHICLE_SOCKET)
     } else {
         runtime.join("vehicle.sock")
+    };
+    let phone_socket = if let Some(path) = env::var_os("STARSHIP_PHONE_LOCAL_SOCKET") {
+        PathBuf::from(path)
+    } else if options.isolate {
+        PathBuf::from(DEFAULT_ISOLATED_PHONE_SOCKET)
+    } else {
+        runtime.join("phone.sock")
+    };
+    let location_socket = if let Some(path) = env::var_os("STARSHIP_LOCATION_LOCAL_SOCKET") {
+        PathBuf::from(path)
+    } else if options.isolate {
+        PathBuf::from(DEFAULT_ISOLATED_LOCATION_SOCKET)
+    } else {
+        runtime.join("location.sock")
     };
     if options.isolate {
         identity::directory(
@@ -490,10 +849,12 @@ async fn run(
         identity::launch(&mut cmd, identity::DISPLAY, identity::DISPLAY);
     }
     let mut compositor = ManagedChild::spawn(&mut cmd).context("start Starship compositor")?;
-    let sockets: Vec<_> = AppletRole::ALL
+    let mut sockets: Vec<_> = AppletRole::ALL
         .iter()
         .map(|role| display_runtime.join(role.name()))
         .collect();
+    let widget_ctl_socket = display_runtime.join(WIDGET_CTL_SOCKET);
+    sockets.push(widget_ctl_socket.clone());
     wait_for_sockets(&mut compositor, "Starship compositor", &sockets).await?;
 
     if options.isolate {
@@ -538,12 +899,37 @@ async fn run(
     let widget_host_socket = env::var_os("STARSHIP_WIDGET_HOST_SOCKET")
         .map(PathBuf::from)
         .unwrap_or_else(|| runtime.join(WIDGET_HOST_SOCKET));
-    let cluster_widget_state_socket = (profile == "cluster")
-        .then(|| runtime.join(CLUSTER_WIDGET_STATE_SOCKET));
+    let cluster_widget_state_socket =
+        (profile == "cluster").then(|| runtime.join(CLUSTER_WIDGET_STATE_SOCKET));
     let cluster_widget_state_listener = cluster_widget_state_socket
         .as_deref()
         .map(|sock| widget::bind_cluster_widget_state_socket(sock, options.isolate))
         .transpose()?;
+
+    let mut infotainment_ctl_stream = if profile == "infotainment" {
+        let stream = UnixStream::connect(&widget_ctl_socket)
+            .context("connect to infotainment compositor widget-ctl socket")?;
+        stream
+            .set_nonblocking(true)
+            .context("configure infotainment widget-ctl nonblocking")?;
+        Some(stream)
+    } else {
+        None
+    };
+
+    let infotainment_backend_and_broker = if profile == "infotainment" {
+        let backend = runtime::select_backend(spawner.clone(), runtime)?;
+        let broker = broker::AppBroker::new(broker::BrokerConfig {
+            sandbox_mode: backend.mode().as_str().to_owned(),
+            vehicle_socket: vehicle_socket.clone(),
+            phone_socket: phone_socket.clone(),
+            location_socket: location_socket.clone(),
+            widget_board_endpoint: widget_board_socket.clone(),
+        });
+        Some((backend, broker))
+    } else {
+        None
+    };
 
     let widget_task = match profile {
         "cluster" => {
@@ -601,13 +987,31 @@ async fn run(
                     Ok(target) => {
                         for app in &mut applets {
                             if app.matches_target(&target) {
-                                app.reload(&display_runtime)?;
+                                let mut sb = infotainment_backend_and_broker.as_ref().map(|(backend, broker)| {
+                                    InfotainmentSandbox {
+                                        app_runtime_root: runtime,
+                                        backend,
+                                        broker,
+                                        spawner,
+                                        compositor_ctl: &mut infotainment_ctl_stream,
+                                    }
+                                });
+                                app.reload(&display_runtime, sb.as_mut())?;
                             }
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
                         for app in &mut applets {
-                            app.reload(&display_runtime)?;
+                            let mut sb = infotainment_backend_and_broker.as_ref().map(|(backend, broker)| {
+                                InfotainmentSandbox {
+                                    app_runtime_root: runtime,
+                                    backend,
+                                    broker,
+                                    spawner,
+                                    compositor_ctl: &mut infotainment_ctl_stream,
+                                }
+                            });
+                            app.reload(&display_runtime, sb.as_mut())?;
                         }
                     }
                     Err(broadcast::error::RecvError::Closed) => {
@@ -618,6 +1022,8 @@ async fn run(
         }
         #[cfg(not(feature = "dev-reload"))]
         tick.tick().await;
+
+        drain_compositor_ctl_events(&mut infotainment_ctl_stream);
 
         if let Some(status) = compositor.child.try_wait()? {
             return compositor_exit(status, options.display_mode);
@@ -639,6 +1045,16 @@ async fn run(
         let host_sock_ref = (profile == "infotainment").then_some(widget_host_socket.as_path());
         let state_sock_ref = cluster_widget_state_socket.as_deref();
         for app in &mut applets {
+            let mut sb = infotainment_backend_and_broker
+                .as_ref()
+                .filter(|_| app.role == AppletRole::MainContent)
+                .map(|(backend, broker)| InfotainmentSandbox {
+                    app_runtime_root: runtime,
+                    backend,
+                    broker,
+                    spawner,
+                    compositor_ctl: &mut infotainment_ctl_stream,
+                });
             app.poll(
                 &display_runtime,
                 options.bin_dir,
@@ -646,6 +1062,8 @@ async fn run(
                 host_sock_ref,
                 state_sock_ref,
                 options.display_mode,
+                options.isolate,
+                sb.as_mut(),
             )?;
         }
         let ready = applets.iter().all(Applet::ready);
@@ -696,6 +1114,7 @@ async fn run_both(
     bin_dir: &Path,
     display_mode: DisplayMode,
     isolate: bool,
+    spawner: &spawner::SpawnerClient,
     #[cfg(feature = "dev-reload")] cluster_reload: Option<broadcast::Receiver<String>>,
     #[cfg(feature = "dev-reload")] infotainment_reload: Option<broadcast::Receiver<String>>,
 ) -> Result<()> {
@@ -722,6 +1141,7 @@ async fn run_both(
             &cluster_ready,
             "cluster",
             options,
+            spawner,
             #[cfg(feature = "dev-reload")]
             cluster_reload,
         ) => {
@@ -732,6 +1152,7 @@ async fn run_both(
             &infotainment_ready,
             "infotainment",
             options,
+            spawner,
             #[cfg(feature = "dev-reload")]
             infotainment_reload,
         ) => {
@@ -751,10 +1172,15 @@ fn dev_reload_socket_path(runtime_root: Option<&Path>, runtime_path: &Path) -> P
         })
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    // 1. Pre-Tokio single-threaded container spawner entrypoint (`starshipd --spawner <fd>`).
+    if spawner::maybe_run_spawner()? {
+        return Ok(());
+    }
+
     let args: Vec<_> = env::args().skip(1).collect();
     let args: Vec<_> = args.iter().map(String::as_str).collect();
+
     #[cfg(feature = "dev-reload")]
     if let ["dev-reload", target] = args.as_slice() {
         let runtime_root = env::var_os("STARSHIP_RUNTIME_DIR").map(PathBuf::from);
@@ -765,8 +1191,12 @@ async fn main() -> Result<()> {
                     .unwrap_or_else(|| PathBuf::from("/run/starship"))
                     .join(dev_reload::DEFAULT_SOCKET_NAME)
             });
-        return dev_reload::send_reload(&socket, target).await;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        return rt.block_on(dev_reload::send_reload(&socket, target));
     }
+
     let (profile, display_mode) = match args.as_slice() {
         ["-h" | "--help"] => {
             println!("{USAGE}");
@@ -780,6 +1210,7 @@ async fn main() -> Result<()> {
         [profile @ ("cluster" | "infotainment" | "both"), "--drm"] => (*profile, DisplayMode::Drm),
         _ => bail!("{USAGE}"),
     };
+
     let isolate = env::var_os("STARSHIP_ISOLATE_USERS").as_deref() == Some("1".as_ref());
     if isolate {
         ensure!(
@@ -811,7 +1242,6 @@ async fn main() -> Result<()> {
         builder.tempdir()?
     };
     let runtime_path = runtime.path().canonicalize()?;
-    let mut terminate = signal(SignalKind::terminate())?;
     let ready_file = runtime_root
         .as_deref()
         .unwrap_or(&runtime_path)
@@ -820,67 +1250,90 @@ async fn main() -> Result<()> {
         remove_if_present(&ready_file)?;
     }
 
-    #[cfg(feature = "dev-reload")]
-    let reload_server = dev_reload::ReloadServer::bind(&dev_reload_socket_path(
-        runtime_root.as_deref(),
-        &runtime_path,
-    ))?;
+    // 2. Spawn strictly single-threaded `--spawner` BEFORE starting Tokio runtime threads.
+    let spawner = spawner::SpawnerClient::spawn_before_tokio()?;
 
-    let launch = async {
+    // 3. Start single-threaded Tokio runtime.
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+
+    let result = rt.block_on(async {
+        let mut terminate = signal(SignalKind::terminate())?;
+
         #[cfg(feature = "dev-reload")]
-        {
-            if profile == "both" {
-                let cluster_rx = reload_server.subscribe();
-                let infotainment_rx = reload_server.subscribe();
-                let run_fut = run_both(
-                    &runtime_path,
-                    bin_dir,
-                    display_mode,
-                    isolate,
-                    Some(cluster_rx),
-                    Some(infotainment_rx),
-                );
-                tokio::select! {
-                    result = run_fut => result,
-                    result = reload_server.serve() => result,
-                }
-            } else {
-                let rx = reload_server.subscribe();
-                let options = LaunchOptions {
-                    bin_dir,
-                    display_mode,
-                    isolate,
-                    both: false,
-                };
-                let run_fut = run(&runtime_path, &ready_file, profile, options, Some(rx));
-                tokio::select! {
-                    result = run_fut => result,
-                    result = reload_server.serve() => result,
+        let reload_server = dev_reload::ReloadServer::bind(&dev_reload_socket_path(
+            runtime_root.as_deref(),
+            &runtime_path,
+        ))?;
+
+        let launch = async {
+            #[cfg(feature = "dev-reload")]
+            {
+                if profile == "both" {
+                    let cluster_rx = reload_server.subscribe();
+                    let infotainment_rx = reload_server.subscribe();
+                    let run_fut = run_both(
+                        &runtime_path,
+                        bin_dir,
+                        display_mode,
+                        isolate,
+                        &spawner,
+                        Some(cluster_rx),
+                        Some(infotainment_rx),
+                    );
+                    tokio::select! {
+                        result = run_fut => result,
+                        result = reload_server.serve() => result,
+                    }
+                } else {
+                    let rx = reload_server.subscribe();
+                    let options = LaunchOptions {
+                        bin_dir,
+                        display_mode,
+                        isolate,
+                        both: false,
+                    };
+                    let run_fut = run(
+                        &runtime_path,
+                        &ready_file,
+                        profile,
+                        options,
+                        &spawner,
+                        Some(rx),
+                    );
+                    tokio::select! {
+                        result = run_fut => result,
+                        result = reload_server.serve() => result,
+                    }
                 }
             }
-        }
-        #[cfg(not(feature = "dev-reload"))]
-        {
-            if profile == "both" {
-                run_both(&runtime_path, bin_dir, display_mode, isolate).await
-            } else {
-                let options = LaunchOptions {
-                    bin_dir,
-                    display_mode,
-                    isolate,
-                    both: false,
-                };
-                run(&runtime_path, &ready_file, profile, options).await
+            #[cfg(not(feature = "dev-reload"))]
+            {
+                if profile == "both" {
+                    run_both(&runtime_path, bin_dir, display_mode, isolate, &spawner).await
+                } else {
+                    let options = LaunchOptions {
+                        bin_dir,
+                        display_mode,
+                        isolate,
+                        both: false,
+                    };
+                    run(&runtime_path, &ready_file, profile, options, &spawner).await
+                }
             }
+        };
+
+        tokio::select! {
+            result = launch => result,
+            _ = terminate.recv() => Ok(()),
+            result = tokio::signal::ctrl_c() => result.map_err(Into::into),
         }
-    };
-    let result = tokio::select! {
-        result = launch => result,
-        _ = terminate.recv() => Ok(()),
-        result = tokio::signal::ctrl_c() => result.map_err(Into::into),
-    };
+    });
+
     if profile != "both" {
         remove_if_present(&ready_file)?;
     }
+    drop(spawner);
     result
 }

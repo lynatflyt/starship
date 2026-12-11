@@ -1,0 +1,48 @@
+#!/sbin/openrc-run
+
+name="starship-phoned"
+description="Starship Phone Connectivity and Location Daemon"
+
+supervisor="supervise-daemon"
+command="/usr/local/bin/starship-phoned"
+command_user="${STARSHIP_PHONED_USER:-starship-phoned}:starship-phone-clients"
+respawn_delay=2
+respawn_max=5
+respawn_period=30
+output_log="/var/log/starship-phoned.log"
+error_log="/var/log/starship-phoned.log"
+
+depend() {
+    need localmount
+    after starship-dev-overlay modules
+}
+
+start_pre() {
+    phoned_user="${STARSHIP_PHONED_USER:-starship-phoned}"
+    install -d -m 0710 -o "${phoned_user}" -g starship-phone-clients /run/starship-phone
+    touch /var/log/starship-phoned.log
+    chown "${phoned_user}:starship-phone-clients" /var/log/starship-phoned.log
+    chmod 0640 /var/log/starship-phoned.log
+    export XDG_RUNTIME_DIR=/run/starship-phone
+    export STARSHIP_PHONE_LOCAL_SOCKET="${STARSHIP_PHONE_LOCAL_SOCKET:-/run/starship-phone/phone.sock}"
+    export STARSHIP_LOCATION_LOCAL_SOCKET="${STARSHIP_LOCATION_LOCAL_SOCKET:-/run/starship-phone/location.sock}"
+    export STARSHIP_PHONE_LOCAL_GROUP_ONLY=1
+    if [ -n "${STARSHIP_MAPS_APP_ID:-}" ]; then
+        export STARSHIP_MAPS_APP_ID
+    fi
+    if [ -n "${STARSHIP_GNSS_DEVICE:-}" ]; then
+        export STARSHIP_GNSS_DEVICE
+    fi
+    if [ -n "${USBMUXD_SOCKET_ADDRESS:-}" ]; then
+        export USBMUXD_SOCKET_ADDRESS
+    fi
+    if [ -n "${STARSHIP_BLUEZ_BUS:-}" ]; then
+        export STARSHIP_BLUEZ_BUS
+    fi
+    if [ -n "${STARSHIP_TETHER_IFACE:-}" ]; then
+        export STARSHIP_TETHER_IFACE
+    fi
+    if [ -n "${STARSHIP_TETHER_MAC:-}" ]; then
+        export STARSHIP_TETHER_MAC
+    fi
+}

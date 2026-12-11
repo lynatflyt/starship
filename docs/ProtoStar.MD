@@ -8,7 +8,7 @@ ProtoStar carries normalized vehicle observations from a vehicle-specific adapte
 
 This is the wire contract for a v1 host and adapter. **Must** marks a requirement and **should** marks a recommendation. The host opens a raw 115200 8N1 TTY. Adapter identity, signal declarations, and capabilities are sent as a JSON manifest. Observations and link messages use binary payloads. `HELLO` is the only host-to-adapter message defined in v1. The `commands` manifest field advertises metadata for future use.
 
-For Rust-based vehicle adapter firmware and host tools, [`crates/protostar-types`](crates/protostar-types/README.md) provides a `#![no_std]` crate with zero external runtime dependencies containing castable canonical signal types, manifest serialization, COBS/CRC-16 framing, and `AdapterSession` glue.
+For Rust-based vehicle adapter firmware and host tools, [`crates/protostar-types`](../crates/protostar-types/README.md) provides a `#![no_std]` crate with zero external runtime dependencies containing castable canonical signal types, manifest serialization, COBS/CRC-16 framing, and `AdapterSession` glue.
 
 ## Serial protocol
 
@@ -73,7 +73,7 @@ The MCU only needs to recognize a fixed-size `HELLO` on receive. Firmware can ge
 
 Set `protocol_version` to the exact string `"1.0"`. The manifest also requires `adapter.name`, `adapter.profile`, `adapter.firmware_version`, and a `write_mode` of `listen_only` or `enabled`. Use `listen_only` for telemetry-only firmware. `commands` is optional metadata and defaults to an empty object. Each entry in `signals` requires a nonzero numeric `id`, a logical `type`, and a wire `encoding`. IDs are unique within the manifest and stable within a vehicle profile. For integer encodings, `scale` defaults to 1 and maps wire integers to engineering units as `value = raw × scale`. The `boolean` type uses `bool` (one byte, exactly `0` or `1`) and omits `scale`. The `integer` and `number` types use `u16`, `i16`, `u32`, or `i32` (two's complement for signed values). The `integer` type uses scale 1. A `number` scale must be finite and positive. `unit` is optional metadata. If present, `stale_after_ms` must be a positive `u32` in milliseconds. Set it for periodic readings and omit it for change-only signals. The manifest determines the exact value width, so each observation carries only the ID and value. The decoded and scaled number must be finite.
 
-The Rust receiver in [`protostar.rs`](crates/starship-protocol/src/protostar.rs) checks the frame and CRC, then decodes each value from the manifest's encoding using explicit little-endian reads. `vehicled` validates the message in its session before updating the cluster snapshot.
+The Rust receiver in [`protostar.rs`](../crates/starship-protocol/src/protostar.rs) checks the frame and CRC, then decodes each value from the manifest's encoding using explicit little-endian reads. `vehicled` validates the message in its session before updating the cluster snapshot.
 
 ### Canonical vehicle signals
 
@@ -86,7 +86,7 @@ Use these names when translating vehicle-specific CAN readings into ProtoStar. T
 | Security | `doors.driver.ajar` | Boolean, true when the driver's door is ajar | `boolean`, no unit |
 | Security | `doors.driver.locked` | Boolean, true when the driver's door is locked | `boolean`, no unit |
 
-Starship checks both the manifest declaration and the decoded reading against the [shared signal catalog](crates/starship-protocol/src/vehicle_signals.rs) before publishing it to subscribers. A declaration with incompatible semantics is omitted from the vehicle state view. An invalid reading for a compatible declaration is shown as unavailable. Freshness is tracked from valid observations only.
+Starship checks both the manifest declaration and the decoded reading against the [shared signal catalog](../crates/starship-protocol/src/vehicle_signals.rs) before publishing it to subscribers. A declaration with incompatible semantics is omitted from the vehicle state view. An invalid reading for a compatible declaration is shown as unavailable. Freshness is tracked from valid observations only.
 
 Example manifest payload, expanded for readability:
 
@@ -143,19 +143,19 @@ The bench (`crates/protostar-bench`) and headless simulator (`scripts/protostar-
 
 ## Implementing an adapter
 
-1. **Translate your source.** Keep vehicle-specific bus selection, message IDs, bit layouts, scaling, and validity checks in the vehicle profile. With [`protostar-types`](crates/protostar-types/README.md), decode your CAN frames and cast/construct `VehicleSpeed`, `EngineRpm`, `DriverDoorAjar`, or `DriverDoorLocked` directly into `AdapterSession` using your manifest signal IDs. For bench development, use controlled synthetic inputs or recorded observations.
+1. **Translate your source.** Keep vehicle-specific bus selection, message IDs, bit layouts, scaling, and validity checks in the vehicle profile. With [`protostar-types`](../crates/protostar-types/README.md), decode your CAN frames and cast/construct `VehicleSpeed`, `EngineRpm`, `DriverDoorAjar`, or `DriverDoorLocked` directly into `AdapterSession` using your manifest signal IDs. For bench development, use controlled synthetic inputs or recorded observations.
 2. **Declare what you can observe.** Build the manifest from supported signals, assign the correct freshness rules, and start in `listen_only`. Avoid default values for measurements you have yet to observe.
 3. **Start each session with a manifest.** Once connected, send initial observations that you can stand behind. For an already-open door, send `true` if the source provides that state. If the source only reports changes and you have no valid initial observation, wait for one.
 4. **Keep the session and the observations fresh.** Publish periodic measurements at their intended cadence and forward changes to event-driven signals. Send heartbeats while there is no telemetry. Report source continuity loss with `SOURCE_STATUS = 0` so the host invalidates readings.
 5. **Test through the cluster.** Start Starship before the adapter exists. Then connect, confirm the manifest and initial readings, change the door and speed, pause speed while keeping the link alive, and detach and reconnect. The cluster should remain running throughout.
 
-The interactive Qt 6 bench is [`protostar-bench`](crates/protostar-bench/src/main.rs), and the headless/scripted simulator is [the host simulator](scripts/protostar-sim.py). Its control socket stays on the host. Its `set` commands change simulated inputs and are separate from the ProtoStar wire protocol.
+The interactive Qt 6 bench is [`protostar-bench`](../crates/protostar-bench/src/main.rs), and the headless/scripted simulator is [the host simulator](../scripts/protostar-sim.py). Its control socket stays on the host. Its `set` commands change simulated inputs and are separate from the ProtoStar wire protocol.
 
-After building the workspace binaries with `cargo build --locked --workspace`, run `./scripts/test-protostar.sh` on Linux with Python 3, Weston, and the headless GL backend and kiosk shell. For the container test path, see [Attach the host-side ProtoStar simulator](README.md#attach-the-host-side-protostar-simulator).
+After building the workspace binaries with `cargo build --locked --workspace`, run `./scripts/test-protostar.sh` on Linux with Python 3, Weston, and the headless GL backend and kiosk shell. For the container test path, see [Attach the host-side ProtoStar simulator](../README.md#attach-the-host-side-protostar-simulator).
 
 ## What Starship does with the data
 
-Cluster `vehicled` maintains an in-memory snapshot. The cluster UI reads an authorized view over a local Unix socket. Infotainment `vehicled` can subscribe to a separately authorized export from the cluster and serve views of that export to its own local clients. See the [Starship vehicle service](crates/starship-vehicled/README.md) for the host-side service and permissions.
+Cluster `vehicled` maintains an in-memory snapshot. The cluster UI reads an authorized view over a local Unix socket. Infotainment `vehicled` can subscribe to a separately authorized export from the cluster and serve views of that export to its own local clients. See the [Starship vehicle service](../crates/starship-vehicled/README.md) for the host-side service and permissions.
 
 - **Unsupported** means the connected manifest omits the signal.
 - **Unknown** means the signal is declared and has no valid initial observation in this session.
@@ -173,4 +173,4 @@ The cluster UI displays adapter identity, version, write mode, supported signals
 - **Confirm changes from observations.** A future command response should say whether the adapter accepted a request. The UI should show the new state only after a fresh observation confirms it. Request IDs, results, and confirmation timeouts still need to be specified.
 - **Preserve uncertainty.** A live adapter connection and a valid vehicle reading are separate facts. Production firmware must detect vehicle-source continuity loss and report it promptly with `SOURCE_STATUS`.
 
-The `#![no_std]` wire and signal crate is [`protostar-types`](crates/protostar-types/src/lib.rs). The Starship-side decoder lives in [`protostar.rs`](crates/starship-protocol/src/protostar.rs), and the receiver is [`starship-vehicled`](crates/starship-vehicled/src/main.rs).
+The `#![no_std]` wire and signal crate is [`protostar-types`](../crates/protostar-types/src/lib.rs). The Starship-side decoder lives in [`protostar.rs`](../crates/starship-protocol/src/protostar.rs), and the receiver is [`starship-vehicled`](../crates/starship-vehicled/src/main.rs).

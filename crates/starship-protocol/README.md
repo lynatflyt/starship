@@ -1,14 +1,7 @@
 # Starship Protocol (`starship-protocol`)
 
-Shared wire types for the ProtoStar serial transport and the vehicle service.
+Shared wire types for Starship's vehicle, app broker, cluster widget, phone connectivity, and location services.
 
-[`vehicle_signals.rs`](src/vehicle_signals.rs) defines the canonical signal
-names, manifest requirements, and typed values. `VehicleSignal` wraps
-subsystem enums for chassis, engine, and security. Adapter profiles map
-vehicle-specific readings to the canonical names. Subscribers can use
-`State::reading` to access typed values from the existing state messages.
-
-See [ProtoStar.MD](../../ProtoStar.MD) for the 1.0 binary packet format, manifest,
-session recovery, and adapter implementation guide. The
-[vehicle service](../starship-vehicled/README.md) serves filtered state through
-the versioned JSON messages in [`vehicle_ipc.rs`](src/vehicle_ipc.rs).
+- **Vehicle (`protostar.rs`, `vehicle_signals.rs`, `vehicle_ipc.rs`)** — ProtoStar 1.0 serial transport, canonical vehicle signal catalog, and versioned JSON IPC served by [`starship-vehicled`](../starship-vehicled/README.md). See [docs/ProtoStar.MD](../../docs/ProtoStar.MD).
+- **App Sandbox & Widgets (`app_manifest.rs`, `app_broker.rs`, `widget_ipc.rs`)** — Containerized app capability manifests, `AppBroker` negotiation over `SOCK_SEQPACKET`, and sandboxed cluster widget relay frames.
+- **Phone, Companion & Location (`phone_ipc.rs`, `location_ipc.rs`, `ancs.rs`, `nmea.rs`, `companion_proto.rs`)** — Local IPC for [`starship-phoned`](../starship-phoned/README.md) plus real Apple ANCS / BLE BAS / BLE CTS binary codecs, NMEA 0183 (`GGA`/`RMC`) parsers & encoders, and `usbmuxd` v1 binary/plist + Starship iOS Companion framing. See [docs/CONNECTIVITY.md](../../docs/CONNECTIVITY.md).

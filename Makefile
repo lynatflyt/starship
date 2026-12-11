@@ -1,4 +1,4 @@
-.PHONY: all cluster infotainment both setup-dev-cluster setup-dev-infotainment local-cluster local-infotainment local-both local-protostar local-both-protostar protostar headless containers build check clean qemu qemu-sim qemu-push
+.PHONY: all cluster infotainment both setup-dev-cluster setup-dev-infotainment local-cluster local-infotainment local-infotainment-iphone local-both local-both-iphone local-protostar local-both-protostar iphone-sim iphone-sim-headless protostar headless containers build check clean qemu qemu-sim qemu-push
 
 all: cluster
 
@@ -23,14 +23,26 @@ local-cluster:
 local-infotainment:
 	./scripts/start-starship.sh infotainment
 
+local-infotainment-iphone:
+	./scripts/start-starship.sh infotainment --iphone-sim
+
 local-both:
 	./scripts/start-starship.sh both
+
+local-both-iphone:
+	./scripts/start-starship.sh both --iphone-sim
 
 local-protostar:
 	./scripts/start-starship.sh cluster --protostar
 
 local-both-protostar:
 	./scripts/start-starship.sh both --protostar
+
+iphone-sim:
+	cargo run --locked -p iphone-sim
+
+iphone-sim-headless:
+	cargo run --locked -p iphone-sim -- serve
 
 protostar: qemu-sim
 
