@@ -42,6 +42,13 @@ bool cluster_model_set_widget_frame(
     const unsigned char *data,
     size_t data_len
 );
+bool cluster_validate_encoded_frame_header(
+    uint32_t width,
+    uint32_t height,
+    uint8_t format,
+    const unsigned char *data,
+    size_t data_len
+);
 int cluster_run_qt(
     int argc,
     char **argv,

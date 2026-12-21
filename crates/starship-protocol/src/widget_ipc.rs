@@ -41,7 +41,89 @@ pub const MAX_PRESENTATION_BYTES: usize = MAX_FRAME_RAW_BYTES + 4096;
 
 const FRAME_BINARY_HEADER_SIZE: usize = 16;
 const PNG_MAGIC: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
-const JPEG_MAGIC: [u8; 3] = [0xff, 0xd8, 0xff];
+const PNG_MIN_IHDR_LEN: usize = 33; // 8-byte sig + 4-byte len + 4-byte "IHDR" + 13-byte body + 4-byte CRC
+
+/// Parse `(width, height)` directly from a PNG's mandatory leading IHDR chunk without decoding pixels.
+pub fn parse_png_dimensions(data: &[u8]) -> io::Result<(u32, u32)> {
+    if data.len() < PNG_MIN_IHDR_LEN || data[..PNG_MAGIC.len()] != PNG_MAGIC {
+        return Err(invalid_data("png frame missing valid PNG signature/IHDR"));
+    }
+    let ihdr_len = u32::from_be_bytes([data[8], data[9], data[10], data[11]]);
+    if ihdr_len != 13 || &data[12..16] != b"IHDR" {
+        return Err(invalid_data("png frame missing valid leading IHDR chunk"));
+    }
+    let width = u32::from_be_bytes([data[16], data[17], data[18], data[19]]);
+    let height = u32::from_be_bytes([data[20], data[21], data[22], data[23]]);
+    if width == 0 || height == 0 {
+        return Err(invalid_data("png IHDR declares zero dimension"));
+    }
+    Ok((width, height))
+}
+
+/// Parse `(width, height)` from a JPEG's SOF marker segment without decoding pixels.
+/// Walks marker segments from SOI (`0xFF 0xD8`), skipping fill bytes and non-SOF segments
+/// (`DHT`, `DAC`, `APPn`, `DQT`, etc.), and stops before `SOS` (`0xDA`) / `EOI` (`0xD9`).
+pub fn parse_jpeg_dimensions(data: &[u8]) -> io::Result<(u32, u32)> {
+    if data.len() < 4 || data[0] != 0xff || data[1] != 0xd8 {
+        return Err(invalid_data("jpeg frame missing JPEG SOI header"));
+    }
+    let mut pos = 2usize;
+    while pos < data.len() {
+        if data[pos] != 0xff {
+            return Err(invalid_data("jpeg frame malformed marker alignment"));
+        }
+        while pos < data.len() && data[pos] == 0xff {
+            pos += 1;
+        }
+        if pos >= data.len() {
+            return Err(invalid_data("jpeg frame truncated before SOF marker"));
+        }
+        let marker = data[pos];
+        pos += 1;
+
+        match marker {
+            // Standalone markers with no length field (TEM, RST0..RST7)
+            0x01 | 0xd0..=0xd7 => continue,
+            // EOI or SOS before finding any SOF header
+            0xd9 | 0xda => {
+                return Err(invalid_data("jpeg frame missing SOF header before scan/EOI"));
+            }
+            // Stuffed 0x00 or repeated SOI is invalid at top-level marker framing
+            0x00 | 0xd8 => {
+                return Err(invalid_data("jpeg frame unexpected marker byte"));
+            }
+            _ => {}
+        }
+
+        if pos + 2 > data.len() {
+            return Err(invalid_data("jpeg frame truncated segment length"));
+        }
+        let seg_len = u16::from_be_bytes([data[pos], data[pos + 1]]) as usize;
+        if seg_len < 2 || pos + seg_len > data.len() {
+            return Err(invalid_data("jpeg frame invalid segment length"));
+        }
+
+        // SOF0..SOF15 excluding DHT (0xC4), JPG reserved (0xC8), and DAC (0xCC)
+        let is_sof = matches!(
+            marker,
+            0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf
+        );
+        if is_sof {
+            if seg_len < 8 {
+                return Err(invalid_data("jpeg SOF segment too short"));
+            }
+            let height = u16::from_be_bytes([data[pos + 3], data[pos + 4]]) as u32;
+            let width = u16::from_be_bytes([data[pos + 5], data[pos + 6]]) as u32;
+            if width == 0 || height == 0 {
+                return Err(invalid_data("jpeg SOF declares zero dimension"));
+            }
+            return Ok((width, height));
+        }
+
+        pos += seg_len;
+    }
+    Err(invalid_data("jpeg frame missing SOF header"))
+}
 
 fn default_frame_fps() -> u8 {
     DEFAULT_FRAME_FPS
@@ -325,8 +407,12 @@ impl FramePayload {
                         self.data.len()
                     )));
                 }
-                if self.data.len() < PNG_MAGIC.len() || self.data[..PNG_MAGIC.len()] != PNG_MAGIC {
-                    return Err(invalid_data("png frame missing PNG magic header"));
+                let (encoded_w, encoded_h) = parse_png_dimensions(&self.data)?;
+                if encoded_w != self.width || encoded_h != self.height {
+                    return Err(invalid_data(format!(
+                        "png IHDR dimensions {encoded_w}x{encoded_h} do not match declared {}x{}",
+                        self.width, self.height
+                    )));
                 }
             }
             FrameFormat::Jpeg => {
@@ -336,10 +422,12 @@ impl FramePayload {
                         self.data.len()
                     )));
                 }
-                if self.data.len() < JPEG_MAGIC.len()
-                    || self.data[..JPEG_MAGIC.len()] != JPEG_MAGIC
-                {
-                    return Err(invalid_data("jpeg frame missing JPEG SOI header"));
+                let (encoded_w, encoded_h) = parse_jpeg_dimensions(&self.data)?;
+                if encoded_w != self.width || encoded_h != self.height {
+                    return Err(invalid_data(format!(
+                        "jpeg SOF dimensions {encoded_w}x{encoded_h} do not match declared {}x{}",
+                        self.width, self.height
+                    )));
                 }
             }
         }
@@ -865,6 +953,34 @@ mod tests {
         assert!(too_many_items.validate().is_err());
     }
 
+    fn make_png_header(width: u32, height: u32) -> Vec<u8> {
+        let mut out = Vec::with_capacity(PNG_MIN_IHDR_LEN);
+        out.extend_from_slice(&PNG_MAGIC);
+        out.extend_from_slice(&13u32.to_be_bytes());
+        out.extend_from_slice(b"IHDR");
+        out.extend_from_slice(&width.to_be_bytes());
+        out.extend_from_slice(&height.to_be_bytes());
+        out.extend_from_slice(&[8, 6, 0, 0, 0]); // bit depth, color type, compression, filter, interlace
+        out.extend_from_slice(&[0u8; 4]); // CRC placeholder
+        out
+    }
+
+    fn make_jpeg_header(sof_marker: u8, width: u16, height: u16) -> Vec<u8> {
+        let mut out = vec![0xff, 0xd8]; // SOI
+        // APP0 JFIF segment (16 bytes total)
+        out.extend_from_slice(&[0xff, 0xe0, 0x00, 0x10]);
+        out.extend_from_slice(&[0u8; 14]);
+        // DHT segment (should be skipped, not treated as SOF!)
+        out.extend_from_slice(&[0xff, 0xc4, 0x00, 0x04, 0x00, 0x00]);
+        // Extra 0xFF fill byte before SOF marker
+        out.extend_from_slice(&[0xff, 0xff, sof_marker, 0x00, 0x0b, 0x08]);
+        out.extend_from_slice(&height.to_be_bytes());
+        out.extend_from_slice(&width.to_be_bytes());
+        out.extend_from_slice(&[0x01, 0x01, 0x11, 0x00]); // 1 component
+        out.extend_from_slice(&[0xff, 0xd9]); // EOI
+        out
+    }
+
     #[test]
     fn frame_payload_validates_dimensions_magic_and_mode_bounds() {
         let rgba = FramePayload {
@@ -894,12 +1010,21 @@ mod tests {
             width: MAX_FRAME_WIDTH + 1,
             height: 1,
             format: FrameFormat::Png,
-            data: PNG_MAGIC.to_vec(),
+            data: make_png_header(MAX_FRAME_WIDTH + 1, 1),
         };
         assert!(too_wide.validate().is_err());
 
+        // Valid PNG with matching IHDR dimensions accepted.
+        let ok_png = FramePayload {
+            width: 256,
+            height: 128,
+            format: FrameFormat::Png,
+            data: make_png_header(256, 128),
+        };
+        assert!(ok_png.validate().is_ok());
+
         // Oversized compressed PNG rejected.
-        let mut huge_png = PNG_MAGIC.to_vec();
+        let mut huge_png = make_png_header(256, 256);
         huge_png.resize(MAX_FRAME_ENCODED_BYTES + 1, 0);
         let over_png = FramePayload {
             width: 256,
@@ -909,7 +1034,7 @@ mod tests {
         };
         assert!(over_png.validate().is_err());
 
-        // PNG without magic rejected.
+        // PNG without magic/IHDR rejected.
         let bogus_png = FramePayload {
             width: 32,
             height: 32,
@@ -918,14 +1043,21 @@ mod tests {
         };
         assert!(bogus_png.validate().is_err());
 
-        // Valid JPEG magic accepted, invalid rejected.
+        // Valid JPEG SOF0 & SOF2 accepted.
         let ok_jpeg = FramePayload {
             width: 64,
-            height: 64,
+            height: 48,
             format: FrameFormat::Jpeg,
-            data: vec![0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10],
+            data: make_jpeg_header(0xc0, 64, 48),
         };
         assert!(ok_jpeg.validate().is_ok());
+        let ok_prog_jpeg = FramePayload {
+            width: 320,
+            height: 240,
+            format: FrameFormat::Jpeg,
+            data: make_jpeg_header(0xc2, 320, 240),
+        };
+        assert!(ok_prog_jpeg.validate().is_ok());
 
         // Raw byte length mismatch rejected.
         let short_rgba = FramePayload {
@@ -947,6 +1079,75 @@ mod tests {
         assert!(rgba
             .validate_against_mode(WidgetPayloadMode::StructuredCard)
             .is_err());
+    }
+
+    #[test]
+    fn png_and_jpeg_reject_encoded_header_dimension_mismatches_and_decompression_bombs() {
+        // Decompression bomb: declares 1x1, but PNG IHDR encodes 16384x16384.
+        let png_bomb = FramePayload {
+            width: 1,
+            height: 1,
+            format: FrameFormat::Png,
+            data: make_png_header(16384, 16384),
+        };
+        assert!(png_bomb.validate().is_err());
+
+        // Negotiated-bound bypass attempt: declares 32x32, but PNG IHDR encodes 512x512.
+        let png_bypass = FramePayload {
+            width: 32,
+            height: 32,
+            format: FrameFormat::Png,
+            data: make_png_header(512, 512),
+        };
+        let small_png_mode = WidgetPayloadMode::FrameStream {
+            max_width: 64,
+            max_height: 64,
+            format: FrameFormat::Png,
+            max_fps: 15,
+        };
+        assert!(png_bypass.validate_against_mode(small_png_mode).is_err());
+
+        // Truncated PNG (only magic, missing IHDR) rejected.
+        let png_trunc = FramePayload {
+            width: 16,
+            height: 16,
+            format: FrameFormat::Png,
+            data: PNG_MAGIC.to_vec(),
+        };
+        assert!(png_trunc.validate().is_err());
+
+        // Decompression bomb: declares 1x1, but JPEG SOF0 encodes 8192x8192.
+        let jpeg_bomb = FramePayload {
+            width: 1,
+            height: 1,
+            format: FrameFormat::Jpeg,
+            data: make_jpeg_header(0xc0, 8192, 8192),
+        };
+        assert!(jpeg_bomb.validate().is_err());
+
+        // Negotiated-bound bypass attempt: declares 32x32, but JPEG SOF encodes 256x256.
+        let jpeg_bypass = FramePayload {
+            width: 32,
+            height: 32,
+            format: FrameFormat::Jpeg,
+            data: make_jpeg_header(0xc0, 256, 256),
+        };
+        let small_jpeg_mode = WidgetPayloadMode::FrameStream {
+            max_width: 64,
+            max_height: 64,
+            format: FrameFormat::Jpeg,
+            max_fps: 15,
+        };
+        assert!(jpeg_bypass.validate_against_mode(small_jpeg_mode).is_err());
+
+        // JPEG missing SOF before SOS/EOI rejected.
+        let jpeg_no_sof = FramePayload {
+            width: 16,
+            height: 16,
+            format: FrameFormat::Jpeg,
+            data: vec![0xff, 0xd8, 0xff, 0xe0, 0x00, 0x04, 0x00, 0x00, 0xff, 0xd9],
+        };
+        assert!(jpeg_no_sof.validate().is_err());
     }
 
     #[test]

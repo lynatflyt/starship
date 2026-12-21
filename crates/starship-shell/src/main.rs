@@ -443,3 +443,129 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use starship_protocol::widget_ipc::FrameFormat;
+
+    extern "C" {
+        fn cluster_validate_encoded_frame_header(
+            width: u32,
+            height: u32,
+            format: u8,
+            data: *const u8,
+            data_len: usize,
+        ) -> bool;
+    }
+
+    fn make_png_ihdr(width: u32, height: u32) -> Vec<u8> {
+        let mut out = Vec::with_capacity(33);
+        out.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
+        out.extend_from_slice(&13u32.to_be_bytes());
+        out.extend_from_slice(b"IHDR");
+        out.extend_from_slice(&width.to_be_bytes());
+        out.extend_from_slice(&height.to_be_bytes());
+        out.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        out
+    }
+
+    fn make_jpeg_sof(marker: u8, width: u16, height: u16) -> Vec<u8> {
+        let mut out = vec![0xff, 0xd8, 0xff, 0xe0, 0x00, 0x04, 0x00, 0x00];
+        // DHT segment must be skipped, not confused with SOF.
+        out.extend_from_slice(&[0xff, 0xc4, 0x00, 0x04, 0x00, 0x00]);
+        out.extend_from_slice(&[0xff, 0xff, marker, 0x00, 0x0b, 0x08]);
+        out.extend_from_slice(&height.to_be_bytes());
+        out.extend_from_slice(&width.to_be_bytes());
+        out.extend_from_slice(&[0x01, 0x01, 0x11, 0x00, 0xff, 0xd9]);
+        out
+    }
+
+    #[test]
+    fn cpp_pre_decode_guard_validates_png_and_jpeg_dimensions() {
+        let ok_png = make_png_ihdr(128, 64);
+        assert!(unsafe {
+            cluster_validate_encoded_frame_header(
+                128,
+                64,
+                FrameFormat::Png.to_u8(),
+                ok_png.as_ptr(),
+                ok_png.len(),
+            )
+        });
+
+        // Decompression bomb: declares 1x1, actual PNG IHDR is 8192x8192.
+        let bomb_png = make_png_ihdr(8192, 8192);
+        assert!(!unsafe {
+            cluster_validate_encoded_frame_header(
+                1,
+                1,
+                FrameFormat::Png.to_u8(),
+                bomb_png.as_ptr(),
+                bomb_png.len(),
+            )
+        });
+
+        // Mismatch within global cap: declares 32x32, actual PNG IHDR is 512x512.
+        let mismatch_png = make_png_ihdr(512, 512);
+        assert!(!unsafe {
+            cluster_validate_encoded_frame_header(
+                32,
+                32,
+                FrameFormat::Png.to_u8(),
+                mismatch_png.as_ptr(),
+                mismatch_png.len(),
+            )
+        });
+
+        let ok_jpeg = make_jpeg_sof(0xc0, 320, 240);
+        assert!(unsafe {
+            cluster_validate_encoded_frame_header(
+                320,
+                240,
+                FrameFormat::Jpeg.to_u8(),
+                ok_jpeg.as_ptr(),
+                ok_jpeg.len(),
+            )
+        });
+
+        // Decompression bomb: declares 1x1, actual JPEG SOF is 4096x4096.
+        let bomb_jpeg = make_jpeg_sof(0xc2, 4096, 4096);
+        assert!(!unsafe {
+            cluster_validate_encoded_frame_header(
+                1,
+                1,
+                FrameFormat::Jpeg.to_u8(),
+                bomb_jpeg.as_ptr(),
+                bomb_jpeg.len(),
+            )
+        });
+
+        // Mismatch within global cap: declares 64x64, actual JPEG SOF is 256x256.
+        let mismatch_jpeg = make_jpeg_sof(0xc0, 256, 256);
+        assert!(!unsafe {
+            cluster_validate_encoded_frame_header(
+                64,
+                64,
+                FrameFormat::Jpeg.to_u8(),
+                mismatch_jpeg.as_ptr(),
+                mismatch_jpeg.len(),
+            )
+        });
+    }
+
+    #[test]
+    fn widget_pane_qml_uses_plain_text_on_all_text_elements() {
+        let qml = std::str::from_utf8(CLUSTER_QML_BYTES).unwrap();
+        let (_, widget_pane) = qml
+            .split_once("id: widgetPane")
+            .expect("cluster.qml must contain widgetPane");
+        let text_blocks = widget_pane.matches("Text {").count();
+        let plain_text_decls = widget_pane.matches("textFormat: Text.PlainText").count();
+        assert!(text_blocks > 0);
+        assert_eq!(
+            text_blocks, plain_text_decls,
+            "every Text element inside widgetPane must explicitly set textFormat: Text.PlainText"
+        );
+    }
+}

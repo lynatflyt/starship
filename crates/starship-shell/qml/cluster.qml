@@ -447,6 +447,7 @@ Window {
                                     id: npBadgeText
                                     anchors.centerIn: parent
                                     text: widgetPane.card.playing ? "NOW PLAYING" : "PAUSED"
+                                    textFormat: Text.PlainText
                                     color: widgetPane.card.playing ? "#166534" : "#475569"
                                     font.family: alloFontFamily
                                     font.pixelSize: 11
@@ -458,6 +459,7 @@ Window {
                                 anchors.verticalCenter: parent.verticalCenter
                                 width: parent.width - npBadgeText.implicitWidth - 28
                                 text: clusterModel.widgetId
+                                textFormat: Text.PlainText
                                 color: "#94a3b8"
                                 font.family: alloFontFamily
                                 font.pixelSize: 11
@@ -471,6 +473,7 @@ Window {
                         Text {
                             width: parent.width
                             text: widgetPane.card.title || ""
+                            textFormat: Text.PlainText
                             color: "#0f172a"
                             font.family: alloFontFamily
                             font.pixelSize: Math.max(20, Math.round(widgetPane.height * 0.068))
@@ -484,6 +487,7 @@ Window {
                             width: parent.width
                             visible: (widgetPane.card.artist || "").length > 0
                             text: widgetPane.card.artist || ""
+                            textFormat: Text.PlainText
                             color: "#334155"
                             font.family: alloFontFamily
                             font.pixelSize: Math.max(14, Math.round(widgetPane.height * 0.042))
@@ -495,6 +499,7 @@ Window {
                             width: parent.width
                             visible: (widgetPane.card.album || "").length > 0
                             text: widgetPane.card.album || ""
+                            textFormat: Text.PlainText
                             color: "#64748b"
                             font.family: alloFontFamily
                             font.pixelSize: Math.max(12, Math.round(widgetPane.height * 0.032))
@@ -536,6 +541,7 @@ Window {
                                 Text {
                                     width: parent.width * 0.5
                                     text: root.formatMs(widgetPane.card.progress_ms)
+                                    textFormat: Text.PlainText
                                     color: "#475569"
                                     font.family: alloFontFamily
                                     font.pixelSize: 12
@@ -545,6 +551,7 @@ Window {
                                     width: parent.width * 0.5
                                     horizontalAlignment: Text.AlignRight
                                     text: root.formatMs(widgetPane.card.duration_ms)
+                                    textFormat: Text.PlainText
                                     color: "#64748b"
                                     font.family: alloFontFamily
                                     font.pixelSize: 12
@@ -581,6 +588,7 @@ Window {
                                     id: tbtBadge
                                     anchors.centerIn: parent
                                     text: "NAVIGATION"
+                                    textFormat: Text.PlainText
                                     color: "#1d4ed8"
                                     font.family: alloFontFamily
                                     font.pixelSize: 11
@@ -591,6 +599,7 @@ Window {
                                 anchors.verticalCenter: parent.verticalCenter
                                 width: parent.width - tbtBadge.implicitWidth - 28
                                 text: clusterModel.widgetId
+                                textFormat: Text.PlainText
                                 color: "#94a3b8"
                                 font.family: alloFontFamily
                                 font.pixelSize: 11
@@ -612,6 +621,7 @@ Window {
                                 Text {
                                     anchors.centerIn: parent
                                     text: root.maneuverGlyph(widgetPane.card.maneuver)
+                                    textFormat: Text.PlainText
                                     color: "#ffffff"
                                     font.pixelSize: Math.round(parent.width * 0.56)
                                     font.bold: true
@@ -626,6 +636,7 @@ Window {
                                 Text {
                                     width: parent.width
                                     text: root.formatDistance(widgetPane.card.distance_meters)
+                                    textFormat: Text.PlainText
                                     color: "#0f172a"
                                     font.family: alloFontFamily
                                     font.pixelSize: Math.max(26, Math.round(widgetPane.height * 0.09))
@@ -635,6 +646,7 @@ Window {
                                 Text {
                                     width: parent.width
                                     text: String(widgetPane.card.maneuver || "").replace(/_/g, " ").toUpperCase()
+                                    textFormat: Text.PlainText
                                     color: "#2563eb"
                                     font.family: alloFontFamily
                                     font.pixelSize: 12
@@ -647,6 +659,7 @@ Window {
                         Text {
                             width: parent.width
                             text: widgetPane.card.instruction || ""
+                            textFormat: Text.PlainText
                             color: "#111827"
                             font.family: alloFontFamily
                             font.pixelSize: Math.max(16, Math.round(widgetPane.height * 0.052))
@@ -666,6 +679,7 @@ Window {
                                 id: streetLabel
                                 anchors.centerIn: parent
                                 text: widgetPane.card.street_name || ""
+                                textFormat: Text.PlainText
                                 color: "#1e293b"
                                 font.family: alloFontFamily
                                 font.pixelSize: 13
@@ -703,6 +717,7 @@ Window {
                                     id: stBadge
                                     anchors.centerIn: parent
                                     text: widgetPane.card.badge || ""
+                                    textFormat: Text.PlainText
                                     color: "#0369a1"
                                     font.family: alloFontFamily
                                     font.pixelSize: 11
@@ -713,6 +728,7 @@ Window {
                                 anchors.verticalCenter: parent.verticalCenter
                                 width: parent.width - ((widgetPane.card.badge || "").length > 0 ? stBadge.implicitWidth + 28 : 0)
                                 text: clusterModel.widgetId
+                                textFormat: Text.PlainText
                                 color: "#94a3b8"
                                 font.family: alloFontFamily
                                 font.pixelSize: 11
@@ -724,6 +740,7 @@ Window {
                         Text {
                             width: parent.width
                             text: widgetPane.card.title || ""
+                            textFormat: Text.PlainText
                             color: "#0f172a"
                             font.family: alloFontFamily
                             font.pixelSize: Math.max(20, Math.round(widgetPane.height * 0.064))
@@ -735,6 +752,7 @@ Window {
                             width: parent.width
                             visible: (widgetPane.card.subtitle || "").length > 0
                             text: widgetPane.card.subtitle || ""
+                            textFormat: Text.PlainText
                             color: "#475569"
                             font.family: alloFontFamily
                             font.pixelSize: Math.max(12, Math.round(widgetPane.height * 0.034))
@@ -775,6 +793,7 @@ Window {
                                         Text {
                                             width: parent.width
                                             text: (modelData && modelData.length > 0) ? String(modelData[0]).toUpperCase() : ""
+                                            textFormat: Text.PlainText
                                             color: "#64748b"
                                             font.family: alloFontFamily
                                             font.pixelSize: 10
@@ -784,6 +803,7 @@ Window {
                                         Text {
                                             width: parent.width
                                             text: (modelData && modelData.length > 1) ? String(modelData[1]) : ""
+                                            textFormat: Text.PlainText
                                             color: "#0f172a"
                                             font.family: alloFontFamily
                                             font.pixelSize: 14
@@ -835,6 +855,7 @@ Window {
                             anchors.centerIn: parent
                             text: "FRAME STREAM · " + clusterModel.widgetFrameWidth + "×" + clusterModel.widgetFrameHeight
                                 + " · " + clusterModel.widgetId
+                            textFormat: Text.PlainText
                             color: "#e2e8f0"
                             font.family: alloFontFamily
                             font.pixelSize: 10

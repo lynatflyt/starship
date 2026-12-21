@@ -21,10 +21,124 @@
 namespace {
 
 constexpr int kMaxFrameDim = 1024;
+constexpr size_t kMaxEncodedBytes = 512u * 1024u;
 constexpr uint8_t kFormatRgba8888 = 0;
 constexpr uint8_t kFormatRgb888 = 1;
 constexpr uint8_t kFormatPng = 2;
 constexpr uint8_t kFormatJpeg = 3;
+
+uint32_t readBe32(const unsigned char *p) {
+    return (static_cast<uint32_t>(p[0]) << 24) |
+           (static_cast<uint32_t>(p[1]) << 16) |
+           (static_cast<uint32_t>(p[2]) << 8) |
+           static_cast<uint32_t>(p[3]);
+}
+
+uint16_t readBe16(const unsigned char *p) {
+    return static_cast<uint16_t>((static_cast<uint16_t>(p[0]) << 8) | static_cast<uint16_t>(p[1]));
+}
+
+bool parsePngDimensions(const unsigned char *data, size_t dataLen, uint32_t &outW, uint32_t &outH) {
+    static constexpr unsigned char kPngSig[8] = {0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a};
+    if (!data || dataLen < 33u) {
+        return false;
+    }
+    for (size_t i = 0; i < 8u; ++i) {
+        if (data[i] != kPngSig[i]) {
+            return false;
+        }
+    }
+    if (readBe32(data + 8) != 13u ||
+        data[12] != 'I' || data[13] != 'H' || data[14] != 'D' || data[15] != 'R') {
+        return false;
+    }
+    const uint32_t w = readBe32(data + 16);
+    const uint32_t h = readBe32(data + 20);
+    if (w == 0u || h == 0u) {
+        return false;
+    }
+    outW = w;
+    outH = h;
+    return true;
+}
+
+bool parseJpegDimensions(const unsigned char *data, size_t dataLen, uint32_t &outW, uint32_t &outH) {
+    if (!data || dataLen < 4u || data[0] != 0xffu || data[1] != 0xd8u) {
+        return false;
+    }
+    size_t pos = 2u;
+    while (pos < dataLen) {
+        if (data[pos] != 0xffu) {
+            return false;
+        }
+        while (pos < dataLen && data[pos] == 0xffu) {
+            ++pos;
+        }
+        if (pos >= dataLen) {
+            return false;
+        }
+        const uint8_t marker = data[pos++];
+        if (marker == 0x01u || (marker >= 0xd0u && marker <= 0xd7u)) {
+            continue;
+        }
+        if (marker == 0xd9u || marker == 0xdau || marker == 0x00u || marker == 0xd8u) {
+            return false;
+        }
+        if (pos + 2u > dataLen) {
+            return false;
+        }
+        const size_t segLen = readBe16(data + pos);
+        if (segLen < 2u || pos + segLen > dataLen) {
+            return false;
+        }
+        const bool isSof = (marker >= 0xc0u && marker <= 0xcfu) &&
+                           marker != 0xc4u && marker != 0xc8u && marker != 0xccu;
+        if (isSof) {
+            if (segLen < 8u) {
+                return false;
+            }
+            const uint32_t h = readBe16(data + pos + 3);
+            const uint32_t w = readBe16(data + pos + 5);
+            if (w == 0u || h == 0u) {
+                return false;
+            }
+            outW = w;
+            outH = h;
+            return true;
+        }
+        pos += segLen;
+    }
+    return false;
+}
+
+bool validateEncodedHeaderMatches(
+    uint32_t width,
+    uint32_t height,
+    uint8_t format,
+    const unsigned char *data,
+    size_t dataLen
+) {
+    if (!data || dataLen == 0u || dataLen > kMaxEncodedBytes ||
+        width == 0u || height == 0u ||
+        width > static_cast<uint32_t>(kMaxFrameDim) ||
+        height > static_cast<uint32_t>(kMaxFrameDim)) {
+        return false;
+    }
+    uint32_t encodedW = 0u;
+    uint32_t encodedH = 0u;
+    if (format == kFormatPng) {
+        if (!parsePngDimensions(data, dataLen, encodedW, encodedH)) {
+            return false;
+        }
+    } else if (format == kFormatJpeg) {
+        if (!parseJpegDimensions(data, dataLen, encodedW, encodedH)) {
+            return false;
+        }
+    } else {
+        return false;
+    }
+    return encodedW == width && encodedH == height;
+}
 
 struct FrameStore {
     std::mutex mu;
@@ -109,10 +223,14 @@ QImage decodeValidatedImage(
     }
     case kFormatPng:
     case kFormatJpeg: {
+        // Validate encoded PNG IHDR / JPEG SOF dimensions BEFORE invoking QImage::fromData
+        // so a small compressed frame cannot trigger oversized allocations or bypass bounds.
+        if (!validateEncodedHeaderMatches(width, height, format, data, dataLen)) {
+            return {};
+        }
         const char *fmt = (format == kFormatPng) ? "PNG" : "JPEG";
         QImage decoded = QImage::fromData(data, static_cast<int>(dataLen), fmt);
-        if (decoded.isNull() || decoded.width() <= 0 || decoded.height() <= 0 ||
-            decoded.width() > kMaxFrameDim || decoded.height() > kMaxFrameDim) {
+        if (decoded.isNull() || decoded.width() != w || decoded.height() != h) {
             return {};
         }
         return decoded;
@@ -430,6 +548,16 @@ extern "C" int cluster_run_qt(
         handle->alive = false;
     }
     return rc;
+}
+
+extern "C" bool cluster_validate_encoded_frame_header(
+    uint32_t width,
+    uint32_t height,
+    uint8_t format,
+    const unsigned char *data,
+    size_t data_len
+) {
+    return validateEncodedHeaderMatches(width, height, format, data, data_len);
 }
 
 extern "C" void cluster_model_destroy(ClusterModelHandle *handle) {
