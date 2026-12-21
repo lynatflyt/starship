@@ -7,10 +7,16 @@ TARGET="${1:-cluster}"
 QEMU_ROOT="${STARSHIP_QEMU_ROOT:-.protostar/qemu}"
 CLUSTER_BOARD_PORT="${STARSHIP_QEMU_CLUSTER_BOARD_PORT:-19400}"
 INFOTAINMENT_BOARD_PORT="${STARSHIP_QEMU_INFOTAINMENT_BOARD_PORT:-19401}"
+DRY_RUN="${STARSHIP_QEMU_DRY_RUN:-0}"
 
 if [ "${TARGET}" = "both" ]; then
     CLUSTER_IMG="${STARSHIP_QEMU_CLUSTER_IMAGE:-${QEMU_ROOT}/cluster/starship-cluster-dev.qcow2}"
     INFOTAINMENT_IMG="${STARSHIP_QEMU_INFOTAINMENT_IMAGE:-${QEMU_ROOT}/infotainment/starship-infotainment-dev.qcow2}"
+    if [ "${DRY_RUN}" = "1" ]; then
+        STARSHIP_QEMU_IMAGE="${CLUSTER_IMG}" "$0" cluster
+        STARSHIP_QEMU_IMAGE="${INFOTAINMENT_IMG}" "$0" infotainment
+        exit 0
+    fi
     missing=0
     if [ ! -f "${CLUSTER_IMG}" ]; then
         echo "Cluster QEMU disk image not found: ${CLUSTER_IMG} (run 'make setup-dev-cluster')" >&2
@@ -55,6 +61,7 @@ if [ "${TARGET}" = "both" ]; then
 fi
 
 BOARD_NET_ARGS=()
+GPU_AUTO_VENUS="0"
 case "${TARGET}" in
     cluster)
         PROFILE="cluster"
@@ -62,6 +69,11 @@ case "${TARGET}" in
         IMAGE="${STARSHIP_QEMU_IMAGE:-${PROFILE_DIR}/starship-cluster-dev.qcow2}"
         DEFAULT_SSH_PORT="2222"
         SSH_PORT="${STARSHIP_QEMU_CLUSTER_SSH_PORT:-${STARSHIP_QEMU_SSH_PORT:-${DEFAULT_SSH_PORT}}}"
+        # Constrained Radxa Zero 3E-class Cluster SBC budget
+        MEMORY="${STARSHIP_QEMU_CLUSTER_MEMORY:-${STARSHIP_QEMU_MEMORY:-1024}}"
+        CPUS="${STARSHIP_QEMU_CLUSTER_CPUS:-${STARSHIP_QEMU_CPUS:-2}}"
+        GPU_DEVICE="${STARSHIP_QEMU_CLUSTER_GPU_DEVICE:-${STARSHIP_QEMU_GPU_DEVICE:-}}"
+        GPU_AUTO_VENUS="0"
         PROTOSTAR_SOCK="${STARSHIP_QEMU_PROTOSTAR_SOCK:-${QEMU_ROOT}/protostar.sock}"
         MON_SOCK="${STARSHIP_QEMU_MON_SOCK:-${PROFILE_DIR}/qemu-mon.sock}"
         VM_NAME="Starship Cluster"
@@ -77,6 +89,11 @@ case "${TARGET}" in
         IMAGE="${STARSHIP_QEMU_IMAGE:-${PROFILE_DIR}/starship-infotainment-dev.qcow2}"
         DEFAULT_SSH_PORT="2223"
         SSH_PORT="${STARSHIP_QEMU_INFOTAINMENT_SSH_PORT:-${STARSHIP_QEMU_SSH_PORT:-${DEFAULT_SSH_PORT}}}"
+        # Main Compute Unit (QCS6490 / RK3588-class) Infotainment domain budget
+        MEMORY="${STARSHIP_QEMU_INFOTAINMENT_MEMORY:-${STARSHIP_QEMU_MEMORY:-4096}}"
+        CPUS="${STARSHIP_QEMU_INFOTAINMENT_CPUS:-${STARSHIP_QEMU_CPUS:-4}}"
+        GPU_DEVICE="${STARSHIP_QEMU_INFOTAINMENT_GPU_DEVICE:-${STARSHIP_QEMU_GPU_DEVICE:-}}"
+        GPU_AUTO_VENUS="1"
         PROTOSTAR_SOCK=""
         MON_SOCK="${STARSHIP_QEMU_MON_SOCK:-${PROFILE_DIR}/qemu-mon.sock}"
         VM_NAME="Starship Infotainment"
@@ -93,6 +110,10 @@ case "${TARGET}" in
         PROFILE_DIR="${QEMU_ROOT}"
         IMAGE="${TARGET}"
         SSH_PORT="${STARSHIP_QEMU_SSH_PORT:-2222}"
+        MEMORY="${STARSHIP_QEMU_MEMORY:-2048}"
+        CPUS="${STARSHIP_QEMU_CPUS:-2}"
+        GPU_DEVICE="${STARSHIP_QEMU_GPU_DEVICE:-}"
+        GPU_AUTO_VENUS="1"
         PROTOSTAR_SOCK="${STARSHIP_QEMU_PROTOSTAR_SOCK:-${QEMU_ROOT}/protostar.sock}"
         MON_SOCK="${STARSHIP_QEMU_MON_SOCK:-${PROFILE_DIR}/qemu-mon.sock}"
         VM_NAME="Starship QEMU"
@@ -102,9 +123,26 @@ case "${TARGET}" in
         ;;
 esac
 
-MEMORY="${STARSHIP_QEMU_MEMORY:-2048}"
-CPUS="${STARSHIP_QEMU_CPUS:-2}"
 DISPLAY_BACKEND="${STARSHIP_QEMU_DISPLAY:-gtk,gl=on}"
+
+if [ -z "${GPU_DEVICE}" ]; then
+    if [ "${GPU_AUTO_VENUS}" = "1" ] \
+        && [ -r /dev/udmabuf ] && [ -w /dev/udmabuf ] \
+        && qemu-system-x86_64 -device virtio-gpu-gl,help 2>/dev/null | grep 'venus=' >/dev/null; then
+        GPU_DEVICE="virtio-gpu-gl,blob=on,venus=on,hostmem=256M"
+    else
+        GPU_DEVICE="virtio-gpu-gl"
+    fi
+fi
+
+print_banner() {
+    echo "[starship-qemu] profile=${PROFILE} ram=${MEMORY}MB vcpus=${CPUS} gpu=${GPU_DEVICE}"
+}
+
+if [ "${DRY_RUN}" = "1" ]; then
+    print_banner
+    exit 0
+fi
 
 if [ ! -f "${IMAGE}" ]; then
     cat >&2 <<EOF
@@ -161,21 +199,13 @@ else
     ACCEL_ARGS=(-cpu max)
 fi
 
-GPU_DEVICE="${STARSHIP_QEMU_GPU_DEVICE:-}"
-if [ -z "${GPU_DEVICE}" ]; then
-    if [ -r /dev/udmabuf ] && [ -w /dev/udmabuf ] \
-        && qemu-system-x86_64 -device virtio-gpu-gl,help 2>/dev/null | grep -q 'venus='; then
-        GPU_DEVICE="virtio-gpu-gl,blob=on,venus=on,hostmem=256M"
-    else
-        GPU_DEVICE="virtio-gpu-gl"
-    fi
-fi
-
 INPUT_ARGS=(-device virtio-tablet-pci -device virtio-keyboard-pci)
 if [ "${STARSHIP_QEMU_MULTITOUCH:-1}" != "0" ] \
-    && qemu-system-x86_64 -device help 2>/dev/null | grep -q 'virtio-multitouch-pci'; then
+    && qemu-system-x86_64 -device help 2>/dev/null | grep 'virtio-multitouch-pci' >/dev/null; then
     INPUT_ARGS+=(-device virtio-multitouch-pci)
 fi
+
+print_banner
 
 exec qemu-system-x86_64 \
     -name "${VM_NAME}" \

@@ -2,6 +2,8 @@
 
 Reference notes for moving Starship from container/QEMU prototypes onto real in-vehicle hardware with **fast boot (<3–5 s)**, **instant backup camera (<200 ms)**, **starter cranking tolerance**, **zero 12 V overnight drain**, and **long-lived ARM performance**.
 
+> See [ISOLATION_ARCHITECTURE.md](ISOLATION_ARCHITECTURE.md) for the full 4-tier Freedom From Interference (FFI) topology separating the ProtoStar VIP MCU, the physically isolated Cluster SBC, and the Xen Type-1 hypervisor on the Main Compute Unit.
+
 ---
 
 ## 1. Core Automotive Requirements
@@ -71,15 +73,18 @@ Do not couple rear-view camera safety to Linux/Wayland startup:
 
 ## 4. Target Compute Hardware Comparison
 
+Starship uses an **asymmetric two-board compute split** (see [ISOLATION_ARCHITECTURE.md](ISOLATION_ARCHITECTURE.md)): a tiny, physically isolated **Cluster SBC** behind the gauge binnacle paired with a higher-performance **Main Compute Unit** behind the radio running Xen Type-1 virtualization for Infotainment and future ADAS domains.
+
 Avoid low-end x86 (Intel Atom / N100) for long-term in-car use due to higher heat/watt in a sealed dash (~2–2.5× power draw vs. modern 6 nm ARM for similar compute).
 
-| Platform | CPU / GPU (Mainline Linux) | Perf / Efficiency | Boot & Power Notes | Verdict |
-| :--- | :--- | :--- | :--- | :--- |
-| **Rockchip RK3588 / RK3588S** (e.g., `Rock 5B`, `Orange Pi 5`, `Core 3588E`) | 4× A76 + 4× A55<br>**Mali-G610 MP4** (Panthor + Mesa) | ~3,100 GB6 MC, ~3,637 Vulkan @ ~8–10 W load (~3–4 W idle) | Boots via **U-Boot SPL + Falcon Mode** to GUI in **~3–5 s** on eMMC/NVMe. Note: mainline exposes separate `card0` (display) & `card1` (`panthor`) DRM nodes—ensure compositor `dmabuf` selects `panthor` so Qt 6 doesn't fall back to `llvmpipe`. Mainline sleep/hibernate is still buggy, so use cold-boot + ProtoStar wake. | **Best balance for <5 s ARM cold boot + open-source Mali/Panthor** |
-| **Qualcomm QCS6490** (e.g., `Radxa Dragon Q6A`, `RUBIK Pi 3`) | 4× A78 + 4× A55<br>**Adreno 643** (Freedreno + Turnip) | ~3,330 GB6 MC, ~3,550 Vulkan @ **~6.4 W load** (~2.5 W idle) | **Best perf/watt** (~2.5× Intel N100 efficiency) and longer CPU/Vulkan runway. **Caveat:** Stock EDK2 UEFI boots slowly (~30 s) unless stripped to Qualcomm's Yocto boot chain (~8.5 s), and Suspend-to-RAM is broken on current desktop images. | **Best ARM perf/watt if boot chain is stripped** |
-| **NXP i.MX8M Plus SoM** (Toradex / Variscite) | 4× A53 + Cortex-M7<br>Vivante (Etnaviv) | Lower GPU ceiling, true `-40°C` to `+85°C/+105°C` automotive silicon | **~2–4 s cold boot** (Falcon Mode) and **~60–150 mW** true `deep` sleep; native CAN without USB adapters. | **Best industrial/cluster-only option** |
-| **Lenovo IdeaPad Duet 3** (`google-wormdingler` ARM tablet) | SD 7c Gen 2 (2× A76 + 6× A55)<br>Adreno 618 | Mid-range (~1,900 GB6 MC), ~1 W idle | Best unlocked **Lenovo ARM tablet** (`depthcharge` + GBB flags remove boot delay; `community`-tier mainline Linux + Mesa). Uses `s2idle` (no S4). | **Best cheap Lenovo bench/prototype tablet** |
-| **OnePlus Pad 3 / 4** (Unlocked ARM tablet) | Snapdragon 8 Elite / `SM8850` | Flagship CPU/GPU headroom | Community mainline 7.x trees with working `s2idle` (~0.35%/hr on Pad 4). Android unlocked-boot splash + USB-C PD/OTG hub caveats + LiPo cabin heat risk. | **Best flagship ARM tablet prototype** |
+| Platform | Target Role | CPU / GPU (Mainline Linux) | Perf / Efficiency | Boot & Power Notes | Verdict |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Radxa Zero 3E** (~$20–$30, RK3566) | **Cluster SBC (Board 1)** | 4× A55, 1 GB LPDDR4, GbE<br>**Mali-G52 EE** (Panfrost + Mesa) | ~1.5–3 W load (~0.8 W idle), ultra-small footprint | **~2–4 s cold boot** (no hypervisor, no WAN, zero third-party apps). Dedicated `board0` GbE link to the Main Unit + USB/UART to ProtoStar VIP MCU. Matches the QEMU `cluster` profile (`1024 MB / 2 vCPU`). | **Recommended constrained Cluster SBC** |
+| **Rockchip RK3588 / RK3588S** (e.g., `Rock 5B`, `Orange Pi 5`, `Core 3588E`) | **Main Compute Unit (Board 2)** | 4× A76 + 4× A55<br>**Mali-G610 MP4** (Panthor + Mesa) | ~3,100 GB6 MC, ~3,637 Vulkan @ ~8–10 W load (~3–4 W idle) | Boots via **U-Boot SPL + Falcon Mode** to GUI in **~3–5 s** on eMMC/NVMe; strong mainline Xen/KVM support for Dom0 + Infotainment/ADAS DomUs. Note: mainline exposes separate `card0` (display) & `card1` (`panthor`) DRM nodes—ensure compositor `dmabuf` selects `panthor` so Qt 6 doesn't fall back to `llvmpipe`. Mainline sleep/hibernate is still buggy, so use cold-boot + ProtoStar wake. | **Best Main Unit balance for <5 s ARM cold boot + open-source Mali/Panthor** |
+| **Qualcomm QCS6490** (e.g., `Radxa Dragon Q6A`, `RUBIK Pi 3`) | **Main Compute Unit (Board 2)** | 4× A78 + 4× A55<br>**Adreno 643** (Freedreno + Turnip) | ~3,330 GB6 MC, ~3,550 Vulkan @ **~6.4 W load** (~2.5 W idle) | **Best perf/watt** (~2.5× Intel N100 efficiency) and longer CPU/Vulkan runway for Xen Infotainment + future ADAS DomUs. **Caveat:** Stock EDK2 UEFI boots slowly (~30 s) unless stripped to Qualcomm's Yocto boot chain (~8.5 s), and Suspend-to-RAM is broken on current desktop images. | **Best Main Unit ARM perf/watt if boot chain is stripped** |
+| **NXP i.MX8M Plus SoM** (Toradex / Variscite) | **Industrial Cluster SBC** | 4× A53 + Cortex-M7<br>Vivante (Etnaviv) | Lower GPU ceiling, true `-40°C` to `+85°C/+105°C` automotive silicon | **~2–4 s cold boot** (Falcon Mode) and **~60–150 mW** true `deep` sleep; native CAN without USB adapters. | **Best industrial-temp cluster-only alternative** |
+| **Lenovo IdeaPad Duet 3** (`google-wormdingler` ARM tablet) | **Bench / Prototype** | SD 7c Gen 2 (2× A76 + 6× A55)<br>Adreno 618 | Mid-range (~1,900 GB6 MC), ~1 W idle | Best unlocked **Lenovo ARM tablet** (`depthcharge` + GBB flags remove boot delay; `community`-tier mainline Linux + Mesa). Uses `s2idle` (no S4). | **Best cheap Lenovo bench/prototype tablet** |
+| **OnePlus Pad 3 / 4** (Unlocked ARM tablet) | **Bench / Prototype** | Snapdragon 8 Elite / `SM8850` | Flagship CPU/GPU headroom | Community mainline 7.x trees with working `s2idle` (~0.35%/hr on Pad 4). Android unlocked-boot splash + USB-C PD/OTG hub caveats + LiPo cabin heat risk. | **Best flagship ARM tablet prototype** |
 
 ---
 
