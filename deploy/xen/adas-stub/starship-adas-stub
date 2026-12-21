@@ -1,0 +1,28 @@
+#!/sbin/openrc-run
+
+name="starship-adas-stub"
+description="Starship isolated ADAS stub heartbeat service (DomU 2)"
+
+supervisor="supervise-daemon"
+command="/usr/local/bin/adas-heartbeat.sh"
+command_args="--interval ${ADAS_HEARTBEAT_INTERVAL_SEC:-1} --log-file /var/log/starship-adas-heartbeat.log --console /dev/hvc0"
+respawn_delay=1
+respawn_max=0
+respawn_period=10
+output_log="/var/log/starship-adas-stub.log"
+error_log="/var/log/starship-adas-stub.log"
+
+depend() {
+    need localmount
+    after modules udev
+}
+
+start_pre() {
+    # Ensure /var/log is writable on immutable read-only ADAS rootfs
+    if [ ! -w /var/log ]; then
+        mount -t tmpfs -o rw,nosuid,nodev,noexec,mode=0755,size=32m tmpfs /var/log 2>/dev/null || true
+    fi
+    if [ -n "${ADAS_HEARTBEAT_IPC_HOST:-}" ]; then
+        command_args="${command_args} --ipc-host ${ADAS_HEARTBEAT_IPC_HOST} --ipc-port ${ADAS_HEARTBEAT_IPC_PORT:-9450}"
+    fi
+}
