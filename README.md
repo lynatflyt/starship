@@ -45,7 +45,10 @@ For testing closer to production (real `/dev/ttyUSB0`, `virtio-gpu-gl` Venus/Zin
 
    Network initialization is backgrounded (`loopback` stays in `boot`, `networking` runs in parallel `default`, and `starship-wan-net` manages Infotainment's SSH `mgmt0` static IP and `iphone_wan` DHCP asynchronously) so the UI boots first in under 5 seconds without waiting for DHCP.
 
-2. Launch one or both QEMU instances (each profile runs in its own VM with isolated disk, monitor socket, and SSH port—`2222` for `cluster`, `2223` for `infotainment`; automatically enables VirtIO-GPU `blob=on,venus=on` when `/dev/udmabuf` is accessible):
+2. Launch one or both QEMU instances (each profile runs in its own VM with isolated disk, monitor socket, and SSH port—`2222` for `cluster`, `2223` for `infotainment`). Defaults mirror Starship's asymmetric target hardware:
+   - **`cluster`** (Radxa Zero 3E-class profile): `1024 MB` RAM, `2` vCPUs, lightweight `virtio-gpu-gl` (no Venus `hostmem=256M` reservation unless explicitly overridden).
+   - **`infotainment`** (Main Compute Unit profile): `4096 MB` RAM, `4` vCPUs, VirtIO-GPU Venus (`virtio-gpu-gl,blob=on,venus=on,hostmem=256M` when `/dev/udmabuf` is accessible; fallback `virtio-gpu-gl`).
+   - Override per profile (`STARSHIP_QEMU_CLUSTER_{MEMORY,CPUS,GPU_DEVICE}`, `STARSHIP_QEMU_INFOTAINMENT_{MEMORY,CPUS,GPU_DEVICE}`) or globally (`STARSHIP_QEMU_{MEMORY,CPUS,GPU_DEVICE}`):
 
    ```sh
    make cluster
@@ -77,6 +80,7 @@ For testing closer to production (real `/dev/ttyUSB0`, `virtio-gpu-gl` Venus/Zin
 
 ## Architecture & protocol docs
 
+- [docs/ISOLATION_ARCHITECTURE.md](docs/ISOLATION_ARCHITECTURE.md) — 4-tier defense-in-depth & Freedom From Interference (FFI) architecture (ProtoStar VIP MCU, physically isolated Radxa Zero 3E Cluster SBC, Xen Type-1 hypervisor on the Main Compute Unit, blast-radius matrix, and ISO 26262 / Snapdragon Ride Flex alignment).
 - [docs/CONNECTIVITY.md](docs/CONNECTIVITY.md) — Infotainment-only iPhone connectivity (wired USB tethering + `usbmuxd` companion app, BLE ANCS/BAS/CTS, A2DP/AVRCP via PipeWire/WirePlumber, unified GNSS/location, and `iphone-sim` / iPhone Bench).
 - [docs/APP_MODEL.md](docs/APP_MODEL.md) — App containerization (`libcontainer` + `starship-spawner`), capability manifests, unified broker, audio focus handoff, and Widevine roadmap.
 - [docs/STARTUP_ARCHITECTURE.md](docs/STARTUP_ARCHITECTURE.md) — Embedded automotive hardware targets, power/wake supervisor, backup camera, and fast-boot checklist.
