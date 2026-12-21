@@ -1131,7 +1131,7 @@ Rectangle {
                                     border.width: 1
                                     Text {
                                         anchors.centerIn: parent
-                                        text: "Send Radar Frame"
+                                        text: "Send Frame"
                                         color: "#ccfbf1"
                                         font.pixelSize: 11
                                         font.bold: true
@@ -1192,7 +1192,7 @@ Rectangle {
                                 Text {
                                     width: parent.width - 150
                                     anchors.verticalCenter: parent.verticalCenter
-                                    text: "Sent: " + (w.cards_sent || 0) + " cards · " + (w.frames_sent || 0) + " frames · HB #" + (w.heartbeat_seq || 0)
+                                    text: (w.viewport_label ? (w.viewport_label + " · ") : "") + (w.cards_sent || 0) + " cards · " + (w.frames_sent || 0) + "/" + (w.frames_acked || 0) + " frames/ack · HB #" + (w.heartbeat_seq || 0)
                                     color: "#8ba0b5"
                                     font.pixelSize: 12
                                     elide: Text.ElideRight
@@ -1289,6 +1289,211 @@ Rectangle {
                                                 font.pixelSize: 11
                                                 wrapMode: Text.Wrap
                                             }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Mode B · Live Stream Content & Framerate Tester Card
+                Rectangle {
+                    width: parent.width
+                    height: streamTesterCol.implicitHeight + 24
+                    radius: 10
+                    color: "#141e29"
+                    border.color: "#223142"
+                    border.width: 1
+
+                    Column {
+                        id: streamTesterCol
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.top: parent.top
+                        anchors.margins: 12
+                        spacing: 10
+
+                        Row {
+                            width: parent.width
+                            spacing: 10
+                            Text {
+                                text: "Mode B · Stream Content & Framerate Test"
+                                color: "#e7edf4"
+                                font.pixelSize: 14
+                                font.bold: true
+                                width: parent.width - 270
+                                elide: Text.ElideRight
+                            }
+                            Text {
+                                width: 260
+                                horizontalAlignment: Text.AlignRight
+                                text: "Ack FPS: " + Number(w.measured_fps || 0).toFixed(0)
+                                    + " fps · " + Number(w.last_frame_kib || 0).toFixed(1) + " KiB"
+                                    + " · drop " + (w.frames_dropped_backpressure || 0)
+                                color: (w.measured_fps || 0) > 0 ? "#34d399" : "#8ba0b5"
+                                font.pixelSize: 12
+                                font.bold: true
+                            }
+                        }
+
+                        Flow {
+                            width: parent.width
+                            spacing: 12
+
+                            Row {
+                                spacing: 6
+                                Text {
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    text: "Scene:"
+                                    color: "#8ba0b5"
+                                    font.pixelSize: 11
+                                }
+                                Repeater {
+                                    model: [
+                                        { id: "fps_sweep", label: "FPS Sweep" },
+                                        { id: "radar", label: "Radar" },
+                                        { id: "horizon", label: "Highway" },
+                                        { id: "color_wave", label: "Color Wave" }
+                                    ]
+                                    delegate: Rectangle {
+                                        required property var modelData
+                                        width: 78
+                                        height: 28
+                                        radius: 6
+                                        color: w.stream_scene === modelData.id ? "#0f3246" : "#182330"
+                                        border.color: w.stream_scene === modelData.id ? "#38bdf8" : "#2b3d52"
+                                        border.width: 1
+                                        Text {
+                                            anchors.centerIn: parent
+                                            text: modelData.label
+                                            color: w.stream_scene === modelData.id ? "#7dd3fc" : "#cbd5e1"
+                                            font.pixelSize: 11
+                                            font.bold: w.stream_scene === modelData.id
+                                        }
+                                        MouseArea {
+                                            anchors.fill: parent
+                                            onClicked: examplesModel.dispatch({
+                                                module: "cluster_widget",
+                                                action: "configure_stream",
+                                                scene: modelData.id
+                                            })
+                                        }
+                                    }
+                                }
+                            }
+
+                            Row {
+                                spacing: 6
+                                Text {
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    text: "Target:"
+                                    color: "#8ba0b5"
+                                    font.pixelSize: 11
+                                }
+                                Repeater {
+                                    model: [5, 15, 24, 30]
+                                    delegate: Rectangle {
+                                        required property int modelData
+                                        width: 54
+                                        height: 28
+                                        radius: 6
+                                        color: (w.stream_target_fps || 15) === modelData ? "#103227" : "#182330"
+                                        border.color: (w.stream_target_fps || 15) === modelData ? "#34d399" : "#2b3d52"
+                                        border.width: 1
+                                        Text {
+                                            anchors.centerIn: parent
+                                            text: modelData + " fps"
+                                            color: (w.stream_target_fps || 15) === modelData ? "#6ee7b7" : "#cbd5e1"
+                                            font.pixelSize: 11
+                                            font.bold: (w.stream_target_fps || 15) === modelData
+                                        }
+                                        MouseArea {
+                                            anchors.fill: parent
+                                            onClicked: examplesModel.dispatch({
+                                                module: "cluster_widget",
+                                                action: "configure_stream",
+                                                target_fps: modelData
+                                            })
+                                        }
+                                    }
+                                }
+                            }
+
+                            Row {
+                                spacing: 6
+                                Text {
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    text: "Accent:"
+                                    color: "#8ba0b5"
+                                    font.pixelSize: 11
+                                }
+                                Repeater {
+                                    model: [
+                                        { id: "cyan", label: "Cyan", hex: "#38bdf8" },
+                                        { id: "emerald", label: "Green", hex: "#34d399" },
+                                        { id: "amber", label: "Amber", hex: "#fbbf24" },
+                                        { id: "rose", label: "Rose", hex: "#fb7185" }
+                                    ]
+                                    delegate: Rectangle {
+                                        required property var modelData
+                                        width: 58
+                                        height: 28
+                                        radius: 6
+                                        color: w.stream_accent === modelData.id ? "#1d2b3a" : "#182330"
+                                        border.color: w.stream_accent === modelData.id ? modelData.hex : "#2b3d52"
+                                        border.width: w.stream_accent === modelData.id ? 2 : 1
+                                        Text {
+                                            anchors.centerIn: parent
+                                            text: modelData.label
+                                            color: modelData.hex
+                                            font.pixelSize: 11
+                                            font.bold: true
+                                        }
+                                        MouseArea {
+                                            anchors.fill: parent
+                                            onClicked: examplesModel.dispatch({
+                                                module: "cluster_widget",
+                                                action: "configure_stream",
+                                                accent: modelData.id
+                                            })
+                                        }
+                                    }
+                                }
+                            }
+
+                            Row {
+                                spacing: 6
+                                Text {
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    text: "JPEG:"
+                                    color: "#8ba0b5"
+                                    font.pixelSize: 11
+                                }
+                                Repeater {
+                                    model: [60, 82, 92]
+                                    delegate: Rectangle {
+                                        required property int modelData
+                                        width: 44
+                                        height: 28
+                                        radius: 6
+                                        color: (w.stream_jpeg_quality || 82) === modelData ? "#1d354d" : "#182330"
+                                        border.color: (w.stream_jpeg_quality || 82) === modelData ? "#38bdf8" : "#2b3d52"
+                                        border.width: 1
+                                        Text {
+                                            anchors.centerIn: parent
+                                            text: "Q" + modelData
+                                            color: (w.stream_jpeg_quality || 82) === modelData ? "#7dd3fc" : "#cbd5e1"
+                                            font.pixelSize: 11
+                                            font.bold: (w.stream_jpeg_quality || 82) === modelData
+                                        }
+                                        MouseArea {
+                                            anchors.fill: parent
+                                            onClicked: examplesModel.dispatch({
+                                                module: "cluster_widget",
+                                                action: "configure_stream",
+                                                jpeg_quality: modelData
+                                            })
                                         }
                                     }
                                 }

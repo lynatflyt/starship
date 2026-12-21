@@ -7,11 +7,12 @@ use anyhow::{bail, Context, Result};
 use protostar_types::{
     adapter::AdapterSession,
     signals::{
-        sim_basic, DriverDoorAjar, DriverDoorLocked, EngineRpm, ProtoStarSignal, SignalBinding,
-        SourceStatus, VehicleSpeed,
+        sim_basic, AdapterInfo, DriverDoorAjar, DriverDoorLocked, EngineRpm, ManifestDef,
+        ObservationValue, ProtoStarSignal, SignalBinding, SignalDef, SourceStatus, VehicleSpeed,
     },
+    vhal::{VehicleGear, VehicleLightState, VehicleTurnSignal},
     wire::encode_frame_with_crc_xor,
-    KIND_HEARTBEAT, KIND_OBSERVATION, MAX_PACKET, MAX_PAYLOAD,
+    Encoding, SignalKind, WriteMode, KIND_HEARTBEAT, KIND_OBSERVATION, MAX_PACKET, MAX_PAYLOAD,
 };
 use serde::{Deserialize, Serialize};
 use starship_protocol::vehicle_ipc::State;
@@ -44,12 +45,259 @@ const SERIAL_BYTES_PER_SEC: f64 = 11_520.0;
 /// Small idle credit so a single live observation packet can start transmitting immediately.
 const SERIAL_BURST_CAP: f64 = 32.0;
 
+/// Full VHAL-modeled ProtoStar 1.0 profile emitted by `protostar-bench`.
+///
+/// Wire IDs 1..=4 stay identical to `protostar_types::signals::sim_basic` for
+/// 100% backward compatibility; IDs 5..=24 cover the extended Phase 2 VHAL
+/// property + area catalog.
+pub mod bench_profile {
+    use super::*;
+
+    pub const ID_GEAR: u16 = 5;
+    pub const ID_FUEL_LEVEL: u16 = 6;
+    pub const ID_EV_BATTERY: u16 = 7;
+    pub const ID_DOOR_PASSENGER: u16 = 8;
+    pub const ID_DOOR_REAR_LEFT: u16 = 9;
+    pub const ID_DOOR_REAR_RIGHT: u16 = 10;
+    pub const ID_DOOR_HOOD: u16 = 11;
+    pub const ID_DOOR_REAR: u16 = 12;
+    pub const ID_LOCK_PASSENGER: u16 = 13;
+    pub const ID_LOCK_REAR_LEFT: u16 = 14;
+    pub const ID_LOCK_REAR_RIGHT: u16 = 15;
+    pub const ID_TURN_SIGNAL: u16 = 16;
+    pub const ID_HAZARD: u16 = 17;
+    pub const ID_HEADLIGHTS: u16 = 18;
+    pub const ID_HVAC_DRIVER: u16 = 19;
+    pub const ID_HVAC_PASSENGER: u16 = 20;
+    pub const ID_TIRE_FL: u16 = 21;
+    pub const ID_TIRE_FR: u16 = 22;
+    pub const ID_TIRE_RL: u16 = 23;
+    pub const ID_TIRE_RR: u16 = 24;
+
+    pub const SIGNALS: [SignalDef; 24] = [
+        sim_basic::SPEED.as_manifest_entry(),
+        sim_basic::DOOR.as_manifest_entry(),
+        sim_basic::RPM.as_manifest_entry(),
+        sim_basic::LOCK.as_manifest_entry(),
+        SignalDef {
+            name: "transmission.gear",
+            id: ID_GEAR,
+            kind: SignalKind::Integer,
+            encoding: Encoding::I32,
+            scale: None,
+            unit: None,
+            stale_after_ms: None,
+        },
+        SignalDef {
+            name: "fuel.level",
+            id: ID_FUEL_LEVEL,
+            kind: SignalKind::Number,
+            encoding: Encoding::U16,
+            scale: Some(0.1),
+            unit: Some("%"),
+            stale_after_ms: Some(2000),
+        },
+        SignalDef {
+            name: "ev.battery_level",
+            id: ID_EV_BATTERY,
+            kind: SignalKind::Number,
+            encoding: Encoding::U16,
+            scale: Some(0.1),
+            unit: Some("%"),
+            stale_after_ms: Some(2000),
+        },
+        SignalDef {
+            name: "doors.ajar@row1_right",
+            id: ID_DOOR_PASSENGER,
+            kind: SignalKind::Boolean,
+            encoding: Encoding::Bool,
+            scale: None,
+            unit: None,
+            stale_after_ms: None,
+        },
+        SignalDef {
+            name: "doors.ajar@row2_left",
+            id: ID_DOOR_REAR_LEFT,
+            kind: SignalKind::Boolean,
+            encoding: Encoding::Bool,
+            scale: None,
+            unit: None,
+            stale_after_ms: None,
+        },
+        SignalDef {
+            name: "doors.ajar@row2_right",
+            id: ID_DOOR_REAR_RIGHT,
+            kind: SignalKind::Boolean,
+            encoding: Encoding::Bool,
+            scale: None,
+            unit: None,
+            stale_after_ms: None,
+        },
+        SignalDef {
+            name: "doors.ajar@hood",
+            id: ID_DOOR_HOOD,
+            kind: SignalKind::Boolean,
+            encoding: Encoding::Bool,
+            scale: None,
+            unit: None,
+            stale_after_ms: None,
+        },
+        SignalDef {
+            name: "doors.ajar@rear",
+            id: ID_DOOR_REAR,
+            kind: SignalKind::Boolean,
+            encoding: Encoding::Bool,
+            scale: None,
+            unit: None,
+            stale_after_ms: None,
+        },
+        SignalDef {
+            name: "doors.locked@row1_right",
+            id: ID_LOCK_PASSENGER,
+            kind: SignalKind::Boolean,
+            encoding: Encoding::Bool,
+            scale: None,
+            unit: None,
+            stale_after_ms: None,
+        },
+        SignalDef {
+            name: "doors.locked@row2_left",
+            id: ID_LOCK_REAR_LEFT,
+            kind: SignalKind::Boolean,
+            encoding: Encoding::Bool,
+            scale: None,
+            unit: None,
+            stale_after_ms: None,
+        },
+        SignalDef {
+            name: "doors.locked@row2_right",
+            id: ID_LOCK_REAR_RIGHT,
+            kind: SignalKind::Boolean,
+            encoding: Encoding::Bool,
+            scale: None,
+            unit: None,
+            stale_after_ms: None,
+        },
+        SignalDef {
+            name: "lights.turn_signal",
+            id: ID_TURN_SIGNAL,
+            kind: SignalKind::Integer,
+            encoding: Encoding::I32,
+            scale: None,
+            unit: None,
+            stale_after_ms: None,
+        },
+        SignalDef {
+            name: "lights.hazard",
+            id: ID_HAZARD,
+            kind: SignalKind::Boolean,
+            encoding: Encoding::Bool,
+            scale: None,
+            unit: None,
+            stale_after_ms: None,
+        },
+        SignalDef {
+            name: "lights.headlights",
+            id: ID_HEADLIGHTS,
+            kind: SignalKind::Integer,
+            encoding: Encoding::I32,
+            scale: None,
+            unit: None,
+            stale_after_ms: None,
+        },
+        SignalDef {
+            name: "hvac.temperature_set@row1_left",
+            id: ID_HVAC_DRIVER,
+            kind: SignalKind::Number,
+            encoding: Encoding::I16,
+            scale: Some(0.1),
+            unit: Some("°C"),
+            stale_after_ms: None,
+        },
+        SignalDef {
+            name: "hvac.temperature_set@row1_right",
+            id: ID_HVAC_PASSENGER,
+            kind: SignalKind::Number,
+            encoding: Encoding::I16,
+            scale: Some(0.1),
+            unit: Some("°C"),
+            stale_after_ms: None,
+        },
+        SignalDef {
+            name: "tires.pressure@front_left",
+            id: ID_TIRE_FL,
+            kind: SignalKind::Number,
+            encoding: Encoding::U16,
+            scale: Some(0.1),
+            unit: Some("kPa"),
+            stale_after_ms: Some(2000),
+        },
+        SignalDef {
+            name: "tires.pressure@front_right",
+            id: ID_TIRE_FR,
+            kind: SignalKind::Number,
+            encoding: Encoding::U16,
+            scale: Some(0.1),
+            unit: Some("kPa"),
+            stale_after_ms: Some(2000),
+        },
+        SignalDef {
+            name: "tires.pressure@rear_left",
+            id: ID_TIRE_RL,
+            kind: SignalKind::Number,
+            encoding: Encoding::U16,
+            scale: Some(0.1),
+            unit: Some("kPa"),
+            stale_after_ms: Some(2000),
+        },
+        SignalDef {
+            name: "tires.pressure@rear_right",
+            id: ID_TIRE_RR,
+            kind: SignalKind::Number,
+            encoding: Encoding::U16,
+            scale: Some(0.1),
+            unit: Some("kPa"),
+            stale_after_ms: Some(2000),
+        },
+    ];
+
+    pub const MANIFEST: ManifestDef<'static> = ManifestDef {
+        adapter: AdapterInfo {
+            name: "ProtoStar Bench Simulator",
+            profile: "sim.vhal",
+            firmware_version: "0.2.0",
+        },
+        write_mode: WriteMode::ListenOnly,
+        signals: &SIGNALS,
+    };
+}
+
 #[derive(Clone, Serialize)]
 pub struct BenchInputSnapshot {
     pub speed: f64,
     pub door: &'static str,
     pub rpm: u32,
     pub lock: &'static str,
+    pub gear: i32,
+    pub fuel_level: f64,
+    pub ev_battery_level: f64,
+    pub door_passenger: bool,
+    pub door_rear_left: bool,
+    pub door_rear_right: bool,
+    pub door_hood: bool,
+    pub door_rear: bool,
+    pub lock_passenger: bool,
+    pub lock_rear_left: bool,
+    pub lock_rear_right: bool,
+    pub turn_signal: i32,
+    pub hazard: bool,
+    pub headlights: i32,
+    pub hvac_driver_c: f64,
+    pub hvac_passenger_c: f64,
+    pub tire_fl_kpa: f64,
+    pub tire_fr_kpa: f64,
+    pub tire_rl_kpa: f64,
+    pub tire_rr_kpa: f64,
     pub paused: bool,
     pub source_ready: bool,
     pub link_up: bool,
@@ -79,6 +327,26 @@ pub struct CommandUpdate {
     pub door: Option<String>,
     pub rpm: Option<u32>,
     pub lock: Option<String>,
+    pub gear: Option<i32>,
+    pub fuel_level: Option<f64>,
+    pub ev_battery_level: Option<f64>,
+    pub door_passenger: Option<bool>,
+    pub door_rear_left: Option<bool>,
+    pub door_rear_right: Option<bool>,
+    pub door_hood: Option<bool>,
+    pub door_rear: Option<bool>,
+    pub lock_passenger: Option<bool>,
+    pub lock_rear_left: Option<bool>,
+    pub lock_rear_right: Option<bool>,
+    pub turn_signal: Option<i32>,
+    pub hazard: Option<bool>,
+    pub headlights: Option<i32>,
+    pub hvac_driver_c: Option<f64>,
+    pub hvac_passenger_c: Option<f64>,
+    pub tire_fl_kpa: Option<f64>,
+    pub tire_fr_kpa: Option<f64>,
+    pub tire_rl_kpa: Option<f64>,
+    pub tire_rr_kpa: Option<f64>,
     pub paused: Option<bool>,
     pub source_ready: Option<bool>,
     pub link_up: Option<bool>,
@@ -187,7 +455,7 @@ impl BenchEngine {
         }
 
         let mut json_buf = [0u8; MAX_PAYLOAD];
-        let manifest_raw = sim_basic::MANIFEST.encode_json(&mut json_buf)?;
+        let manifest_raw = bench_profile::MANIFEST.encode_json(&mut json_buf)?;
         let manifest_val: serde_json::Value = serde_json::from_slice(manifest_raw)?;
         let manifest_pretty = serde_json::to_string_pretty(&manifest_val)?;
 
@@ -220,6 +488,26 @@ impl BenchEngine {
             } else {
                 "unlocked"
             },
+            gear: VehicleGear::PARK,
+            fuel_level: 75.0,
+            ev_battery_level: 82.0,
+            door_passenger: false,
+            door_rear_left: false,
+            door_rear_right: false,
+            door_hood: false,
+            door_rear: false,
+            lock_passenger: opts.locked.is_locked(),
+            lock_rear_left: opts.locked.is_locked(),
+            lock_rear_right: opts.locked.is_locked(),
+            turn_signal: VehicleTurnSignal::NONE,
+            hazard: false,
+            headlights: VehicleLightState::DAYTIME_RUNNING,
+            hvac_driver_c: 21.5,
+            hvac_passenger_c: 21.5,
+            tire_fl_kpa: 230.0,
+            tire_fr_kpa: 230.0,
+            tire_rl_kpa: 230.0,
+            tire_rr_kpa: 230.0,
             paused: false,
             source_ready: true,
             link_up: true,
@@ -430,6 +718,26 @@ struct SimCore {
     rpm: EngineRpm,
     door: DriverDoorAjar,
     locked: DriverDoorLocked,
+    gear: i32,
+    fuel_level_x10: u16,
+    ev_battery_x10: u16,
+    door_passenger: bool,
+    door_rear_left: bool,
+    door_rear_right: bool,
+    door_hood: bool,
+    door_rear: bool,
+    lock_passenger: bool,
+    lock_rear_left: bool,
+    lock_rear_right: bool,
+    turn_signal: i32,
+    hazard: bool,
+    headlights: i32,
+    hvac_driver_x10: i16,
+    hvac_passenger_x10: i16,
+    tire_fl_x10: u16,
+    tire_fr_x10: u16,
+    tire_rl_x10: u16,
+    tire_rr_x10: u16,
     paused: bool,
     source_ready: bool,
     link_up: bool,
@@ -441,11 +749,32 @@ struct SimCore {
 impl SimCore {
     fn new(opts: Options, device_symlink: PathBuf) -> Self {
         let now = Instant::now();
+        let locked_bool = opts.locked.is_locked();
         Self {
             speed: opts.speed,
             rpm: opts.rpm,
             door: opts.door,
             locked: opts.locked,
+            gear: VehicleGear::PARK,
+            fuel_level_x10: 750,
+            ev_battery_x10: 820,
+            door_passenger: false,
+            door_rear_left: false,
+            door_rear_right: false,
+            door_hood: false,
+            door_rear: false,
+            lock_passenger: locked_bool,
+            lock_rear_left: locked_bool,
+            lock_rear_right: locked_bool,
+            turn_signal: VehicleTurnSignal::NONE,
+            hazard: false,
+            headlights: VehicleLightState::DAYTIME_RUNNING,
+            hvac_driver_x10: 215,
+            hvac_passenger_x10: 215,
+            tire_fl_x10: 2300,
+            tire_fr_x10: 2300,
+            tire_rl_x10: 2300,
+            tire_rr_x10: 2300,
             fragment: opts.fragment_packets,
             want_attached: !opts.start_detached,
             opts,
@@ -539,7 +868,7 @@ impl SimCore {
         self.tx_buf.clear();
         let mut frame_buf = [0u8; MAX_PACKET * 2];
         if let Ok(len) = self.session.begin_session_from_def(
-            &sim_basic::MANIFEST,
+            &bench_profile::MANIFEST,
             SourceStatus::from(self.source_ready),
             &mut frame_buf,
         ) {
@@ -559,11 +888,97 @@ impl SimCore {
         self.send_signal(&sim_basic::DOOR, self.door);
         self.send_signal(&sim_basic::RPM, self.rpm);
         self.send_signal(&sim_basic::LOCK, self.locked);
+        self.send_raw(bench_profile::ID_GEAR, ObservationValue::I32(self.gear));
+        self.send_slow_continuous();
+        self.send_raw(
+            bench_profile::ID_DOOR_PASSENGER,
+            ObservationValue::Bool(self.door_passenger),
+        );
+        self.send_raw(
+            bench_profile::ID_DOOR_REAR_LEFT,
+            ObservationValue::Bool(self.door_rear_left),
+        );
+        self.send_raw(
+            bench_profile::ID_DOOR_REAR_RIGHT,
+            ObservationValue::Bool(self.door_rear_right),
+        );
+        self.send_raw(
+            bench_profile::ID_DOOR_HOOD,
+            ObservationValue::Bool(self.door_hood),
+        );
+        self.send_raw(
+            bench_profile::ID_DOOR_REAR,
+            ObservationValue::Bool(self.door_rear),
+        );
+        self.send_raw(
+            bench_profile::ID_LOCK_PASSENGER,
+            ObservationValue::Bool(self.lock_passenger),
+        );
+        self.send_raw(
+            bench_profile::ID_LOCK_REAR_LEFT,
+            ObservationValue::Bool(self.lock_rear_left),
+        );
+        self.send_raw(
+            bench_profile::ID_LOCK_REAR_RIGHT,
+            ObservationValue::Bool(self.lock_rear_right),
+        );
+        self.send_raw(
+            bench_profile::ID_TURN_SIGNAL,
+            ObservationValue::I32(self.turn_signal),
+        );
+        self.send_raw(bench_profile::ID_HAZARD, ObservationValue::Bool(self.hazard));
+        self.send_raw(
+            bench_profile::ID_HEADLIGHTS,
+            ObservationValue::I32(self.headlights),
+        );
+        self.send_raw(
+            bench_profile::ID_HVAC_DRIVER,
+            ObservationValue::I16(self.hvac_driver_x10),
+        );
+        self.send_raw(
+            bench_profile::ID_HVAC_PASSENGER,
+            ObservationValue::I16(self.hvac_passenger_x10),
+        );
+    }
+
+    fn send_slow_continuous(&mut self) {
+        self.send_raw(
+            bench_profile::ID_FUEL_LEVEL,
+            ObservationValue::U16(self.fuel_level_x10),
+        );
+        self.send_raw(
+            bench_profile::ID_EV_BATTERY,
+            ObservationValue::U16(self.ev_battery_x10),
+        );
+        self.send_raw(
+            bench_profile::ID_TIRE_FL,
+            ObservationValue::U16(self.tire_fl_x10),
+        );
+        self.send_raw(
+            bench_profile::ID_TIRE_FR,
+            ObservationValue::U16(self.tire_fr_x10),
+        );
+        self.send_raw(
+            bench_profile::ID_TIRE_RL,
+            ObservationValue::U16(self.tire_rl_x10),
+        );
+        self.send_raw(
+            bench_profile::ID_TIRE_RR,
+            ObservationValue::U16(self.tire_rr_x10),
+        );
     }
 
     fn send_signal<T: ProtoStarSignal>(&mut self, binding: &SignalBinding<T>, value: T) {
         let mut buf = [0u8; 64];
         if let Ok(n) = self.session.encode_signal(binding, value, &mut buf) {
+            self.queue_bytes(&buf[..n]);
+            self.last_packet = Instant::now();
+        }
+    }
+
+    fn send_raw(&mut self, id: u16, value: ObservationValue) {
+        let mut buf = [0u8; 64];
+        if let Ok(n) = self.session.encode_raw_observation(id, value, &mut buf) {
             self.queue_bytes(&buf[..n]);
             self.last_packet = Instant::now();
         }
@@ -617,6 +1032,64 @@ impl SimCore {
             Some(other) => return Err(format!("invalid lock value {other:?}")),
             None => self.locked,
         };
+        let gear = match upd.gear {
+            Some(g) if VehicleGear::is_known(g) => g,
+            Some(other) => return Err(format!("invalid gear code {other}")),
+            None => self.gear,
+        };
+        let fuel_level_x10 = match upd.fuel_level {
+            Some(v) if v.is_finite() && (0.0..=100.0).contains(&v) => (v * 10.0).round() as u16,
+            Some(_) => return Err("fuel_level must be between 0 and 100 %".to_owned()),
+            None => self.fuel_level_x10,
+        };
+        let ev_battery_x10 = match upd.ev_battery_level {
+            Some(v) if v.is_finite() && (0.0..=100.0).contains(&v) => (v * 10.0).round() as u16,
+            Some(_) => return Err("ev_battery_level must be between 0 and 100 %".to_owned()),
+            None => self.ev_battery_x10,
+        };
+        let door_passenger = upd.door_passenger.unwrap_or(self.door_passenger);
+        let door_rear_left = upd.door_rear_left.unwrap_or(self.door_rear_left);
+        let door_rear_right = upd.door_rear_right.unwrap_or(self.door_rear_right);
+        let door_hood = upd.door_hood.unwrap_or(self.door_hood);
+        let door_rear = upd.door_rear.unwrap_or(self.door_rear);
+        let lock_passenger = upd.lock_passenger.unwrap_or(self.lock_passenger);
+        let lock_rear_left = upd.lock_rear_left.unwrap_or(self.lock_rear_left);
+        let lock_rear_right = upd.lock_rear_right.unwrap_or(self.lock_rear_right);
+        let turn_signal = match upd.turn_signal {
+            Some(ts) if VehicleTurnSignal::is_valid(ts) => ts,
+            Some(other) => return Err(format!("invalid turn_signal code {other}")),
+            None => self.turn_signal,
+        };
+        let hazard = upd.hazard.unwrap_or(self.hazard);
+        let headlights = match upd.headlights {
+            Some(hl) if VehicleLightState::is_valid(hl) => hl,
+            Some(other) => return Err(format!("invalid headlights code {other}")),
+            None => self.headlights,
+        };
+        let hvac_driver_x10 = match upd.hvac_driver_c {
+            Some(v) if v.is_finite() && (-40.0..=85.0).contains(&v) => (v * 10.0).round() as i16,
+            Some(_) => return Err("hvac_driver_c must be between -40 and 85 °C".to_owned()),
+            None => self.hvac_driver_x10,
+        };
+        let hvac_passenger_x10 = match upd.hvac_passenger_c {
+            Some(v) if v.is_finite() && (-40.0..=85.0).contains(&v) => (v * 10.0).round() as i16,
+            Some(_) => return Err("hvac_passenger_c must be between -40 and 85 °C".to_owned()),
+            None => self.hvac_passenger_x10,
+        };
+        let parse_tire = |opt: Option<f64>, current: u16, label: &str| -> Result<u16, String> {
+            match opt {
+                Some(v) if v.is_finite() && (0.0..=600.0).contains(&v) => {
+                    Ok((v * 10.0).round() as u16)
+                }
+                Some(_) => Err(format!("{label} must be between 0 and 600 kPa")),
+                None => Ok(current),
+            }
+        };
+        let tire_fl_x10 = parse_tire(upd.tire_fl_kpa, self.tire_fl_x10, "tire_fl_kpa")?;
+        let tire_fr_x10 = parse_tire(upd.tire_fr_kpa, self.tire_fr_x10, "tire_fr_kpa")?;
+        let tire_rl_x10 = parse_tire(upd.tire_rl_kpa, self.tire_rl_x10, "tire_rl_kpa")?;
+        let tire_rr_x10 = parse_tire(upd.tire_rr_kpa, self.tire_rr_x10, "tire_rr_kpa")?;
+
         let paused = upd.paused.unwrap_or(self.paused);
         let source_ready = upd.source_ready.unwrap_or(self.source_ready);
         let link_up = upd.link_up.unwrap_or(self.link_up);
@@ -650,12 +1123,52 @@ impl SimCore {
         let rpm_changed = rpm != self.rpm;
         let door_changed = door != self.door;
         let lock_changed = locked != self.locked;
+        let gear_changed = gear != self.gear;
+        let fuel_changed = fuel_level_x10 != self.fuel_level_x10;
+        let ev_changed = ev_battery_x10 != self.ev_battery_x10;
+        let door_pass_changed = door_passenger != self.door_passenger;
+        let door_rl_changed = door_rear_left != self.door_rear_left;
+        let door_rr_changed = door_rear_right != self.door_rear_right;
+        let door_hood_changed = door_hood != self.door_hood;
+        let door_rear_changed = door_rear != self.door_rear;
+        let lock_pass_changed = lock_passenger != self.lock_passenger;
+        let lock_rl_changed = lock_rear_left != self.lock_rear_left;
+        let lock_rr_changed = lock_rear_right != self.lock_rear_right;
+        let turn_changed = turn_signal != self.turn_signal;
+        let hazard_changed = hazard != self.hazard;
+        let headlights_changed = headlights != self.headlights;
+        let hvac_d_changed = hvac_driver_x10 != self.hvac_driver_x10;
+        let hvac_p_changed = hvac_passenger_x10 != self.hvac_passenger_x10;
+        let tire_fl_changed = tire_fl_x10 != self.tire_fl_x10;
+        let tire_fr_changed = tire_fr_x10 != self.tire_fr_x10;
+        let tire_rl_changed = tire_rl_x10 != self.tire_rl_x10;
+        let tire_rr_changed = tire_rr_x10 != self.tire_rr_x10;
         let source_changed = source_ready != self.source_ready;
 
         self.speed = speed;
         self.rpm = rpm;
         self.door = door;
         self.locked = locked;
+        self.gear = gear;
+        self.fuel_level_x10 = fuel_level_x10;
+        self.ev_battery_x10 = ev_battery_x10;
+        self.door_passenger = door_passenger;
+        self.door_rear_left = door_rear_left;
+        self.door_rear_right = door_rear_right;
+        self.door_hood = door_hood;
+        self.door_rear = door_rear;
+        self.lock_passenger = lock_passenger;
+        self.lock_rear_left = lock_rear_left;
+        self.lock_rear_right = lock_rear_right;
+        self.turn_signal = turn_signal;
+        self.hazard = hazard;
+        self.headlights = headlights;
+        self.hvac_driver_x10 = hvac_driver_x10;
+        self.hvac_passenger_x10 = hvac_passenger_x10;
+        self.tire_fl_x10 = tire_fl_x10;
+        self.tire_fr_x10 = tire_fr_x10;
+        self.tire_rl_x10 = tire_rl_x10;
+        self.tire_rr_x10 = tire_rr_x10;
         self.paused = paused;
         self.fragment = fragment;
         self.link_up = link_up;
@@ -680,6 +1193,120 @@ impl SimCore {
             }
             if sample || speed_changed {
                 self.send_signal(&sim_basic::SPEED, self.speed);
+            }
+            if gear_changed {
+                self.send_raw(bench_profile::ID_GEAR, ObservationValue::I32(self.gear));
+            }
+            if fuel_changed {
+                self.send_raw(
+                    bench_profile::ID_FUEL_LEVEL,
+                    ObservationValue::U16(self.fuel_level_x10),
+                );
+            }
+            if ev_changed {
+                self.send_raw(
+                    bench_profile::ID_EV_BATTERY,
+                    ObservationValue::U16(self.ev_battery_x10),
+                );
+            }
+            if door_pass_changed {
+                self.send_raw(
+                    bench_profile::ID_DOOR_PASSENGER,
+                    ObservationValue::Bool(self.door_passenger),
+                );
+            }
+            if door_rl_changed {
+                self.send_raw(
+                    bench_profile::ID_DOOR_REAR_LEFT,
+                    ObservationValue::Bool(self.door_rear_left),
+                );
+            }
+            if door_rr_changed {
+                self.send_raw(
+                    bench_profile::ID_DOOR_REAR_RIGHT,
+                    ObservationValue::Bool(self.door_rear_right),
+                );
+            }
+            if door_hood_changed {
+                self.send_raw(
+                    bench_profile::ID_DOOR_HOOD,
+                    ObservationValue::Bool(self.door_hood),
+                );
+            }
+            if door_rear_changed {
+                self.send_raw(
+                    bench_profile::ID_DOOR_REAR,
+                    ObservationValue::Bool(self.door_rear),
+                );
+            }
+            if lock_pass_changed {
+                self.send_raw(
+                    bench_profile::ID_LOCK_PASSENGER,
+                    ObservationValue::Bool(self.lock_passenger),
+                );
+            }
+            if lock_rl_changed {
+                self.send_raw(
+                    bench_profile::ID_LOCK_REAR_LEFT,
+                    ObservationValue::Bool(self.lock_rear_left),
+                );
+            }
+            if lock_rr_changed {
+                self.send_raw(
+                    bench_profile::ID_LOCK_REAR_RIGHT,
+                    ObservationValue::Bool(self.lock_rear_right),
+                );
+            }
+            if turn_changed {
+                self.send_raw(
+                    bench_profile::ID_TURN_SIGNAL,
+                    ObservationValue::I32(self.turn_signal),
+                );
+            }
+            if hazard_changed {
+                self.send_raw(bench_profile::ID_HAZARD, ObservationValue::Bool(self.hazard));
+            }
+            if headlights_changed {
+                self.send_raw(
+                    bench_profile::ID_HEADLIGHTS,
+                    ObservationValue::I32(self.headlights),
+                );
+            }
+            if hvac_d_changed {
+                self.send_raw(
+                    bench_profile::ID_HVAC_DRIVER,
+                    ObservationValue::I16(self.hvac_driver_x10),
+                );
+            }
+            if hvac_p_changed {
+                self.send_raw(
+                    bench_profile::ID_HVAC_PASSENGER,
+                    ObservationValue::I16(self.hvac_passenger_x10),
+                );
+            }
+            if tire_fl_changed {
+                self.send_raw(
+                    bench_profile::ID_TIRE_FL,
+                    ObservationValue::U16(self.tire_fl_x10),
+                );
+            }
+            if tire_fr_changed {
+                self.send_raw(
+                    bench_profile::ID_TIRE_FR,
+                    ObservationValue::U16(self.tire_fr_x10),
+                );
+            }
+            if tire_rl_changed {
+                self.send_raw(
+                    bench_profile::ID_TIRE_RL,
+                    ObservationValue::U16(self.tire_rl_x10),
+                );
+            }
+            if tire_rr_changed {
+                self.send_raw(
+                    bench_profile::ID_TIRE_RR,
+                    ObservationValue::U16(self.tire_rr_x10),
+                );
             }
         }
 
@@ -813,6 +1440,26 @@ impl SimCore {
             } else {
                 "unlocked"
             },
+            gear: self.gear,
+            fuel_level: f64::from(self.fuel_level_x10) / 10.0,
+            ev_battery_level: f64::from(self.ev_battery_x10) / 10.0,
+            door_passenger: self.door_passenger,
+            door_rear_left: self.door_rear_left,
+            door_rear_right: self.door_rear_right,
+            door_hood: self.door_hood,
+            door_rear: self.door_rear,
+            lock_passenger: self.lock_passenger,
+            lock_rear_left: self.lock_rear_left,
+            lock_rear_right: self.lock_rear_right,
+            turn_signal: self.turn_signal,
+            hazard: self.hazard,
+            headlights: self.headlights,
+            hvac_driver_c: f64::from(self.hvac_driver_x10) / 10.0,
+            hvac_passenger_c: f64::from(self.hvac_passenger_x10) / 10.0,
+            tire_fl_kpa: f64::from(self.tire_fl_x10) / 10.0,
+            tire_fr_kpa: f64::from(self.tire_fr_x10) / 10.0,
+            tire_rl_kpa: f64::from(self.tire_rl_x10) / 10.0,
+            tire_rr_kpa: f64::from(self.tire_rr_x10) / 10.0,
             paused: self.paused,
             source_ready: self.source_ready,
             link_up: self.link_up,
@@ -837,6 +1484,7 @@ fn run_sim_loop(
     }
     shared.update_from_engine(core.snapshot(), &core.trace);
     let mut next_tick = Instant::now() + Duration::from_millis(200);
+    let mut slow_tick_counter: u8 = 0;
 
     while !stop.load(Ordering::Relaxed) {
         while let Ok(req) = cmd_rx.try_recv() {
@@ -910,6 +1558,7 @@ fn run_sim_loop(
 
         if Instant::now() >= next_tick {
             next_tick = Instant::now() + Duration::from_millis(200);
+            slow_tick_counter = slow_tick_counter.wrapping_add(1);
             if core.opts.connect_socket.is_some()
                 && core.want_attached
                 && !core.endpoint.is_attached()
@@ -922,6 +1571,9 @@ fn run_sim_loop(
                         core.send_signal(&sim_basic::SPEED, core.speed);
                     }
                     core.send_signal(&sim_basic::RPM, core.rpm);
+                    if slow_tick_counter % 4 == 0 {
+                        core.send_slow_continuous();
+                    }
                 } else if core.last_packet.elapsed() >= Duration::from_secs(1) {
                     core.send_heartbeat();
                 }
@@ -985,9 +1637,31 @@ fn open_raw_pty(group: Option<u32>) -> Result<(OwnedFd, OwnedFd, PathBuf)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use protostar_types::HELLO;
+    use protostar_types::{vhal::PropertyKey, HELLO};
+    use starship_protocol::{protostar::Manifest, vehicle_signals::accepts_property_definition};
     use std::io::{Read, Write};
     use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn bench_vhal_manifest_fits_wire_budget_and_matches_protocol() {
+        let mut buf = [0u8; MAX_PAYLOAD];
+        let raw = bench_profile::MANIFEST.encode_json(&mut buf).unwrap();
+        assert!(
+            raw.len() < MAX_PAYLOAD,
+            "manifest JSON ({} bytes) must fit inside MAX_PAYLOAD ({MAX_PAYLOAD})",
+            raw.len()
+        );
+        let parsed: Manifest = serde_json::from_slice(raw).unwrap();
+        assert_eq!(parsed.signals.len(), bench_profile::SIGNALS.len());
+        for (name, sig) in &parsed.signals {
+            let key = PropertyKey::parse_signal_name(name)
+                .unwrap_or_else(|| panic!("unrecognized VHAL signal name in manifest: {name}"));
+            assert!(
+                accepts_property_definition(key, sig),
+                "manifest signal {name} failed accepts_property_definition"
+            );
+        }
+    }
 
     #[test]
     fn connect_socket_handshakes_and_updates_via_control_socket() {
@@ -1021,11 +1695,16 @@ mod tests {
         }
         assert!(received.len() >= 120 && received.contains(&0));
 
-        // Send a command through BenchEngine and verify snapshot reflects it
+        // Send a command covering both legacy and new VHAL fields
         engine
             .send_command(CommandUpdate {
                 speed: Some(42.5),
                 rpm: Some(3200),
+                gear: Some(VehicleGear::DRIVE),
+                door_hood: Some(true),
+                hazard: Some(true),
+                hvac_driver_c: Some(23.0),
+                tire_fl_kpa: Some(180.5),
                 ..Default::default()
             })
             .unwrap();
@@ -1037,6 +1716,11 @@ mod tests {
         assert_eq!(snap["input"]["active"], true);
         assert_eq!(snap["input"]["speed"], 42.5);
         assert_eq!(snap["input"]["rpm"], 3200);
+        assert_eq!(snap["input"]["gear"], VehicleGear::DRIVE);
+        assert_eq!(snap["input"]["door_hood"], true);
+        assert_eq!(snap["input"]["hazard"], true);
+        assert_eq!(snap["input"]["hvac_driver_c"], 23.0);
+        assert_eq!(snap["input"]["tire_fl_kpa"], 180.5);
         assert!(!snap["packets"].as_array().unwrap().is_empty());
     }
 
@@ -1057,23 +1741,23 @@ mod tests {
 
         let engine = BenchEngine::start(&opts).unwrap();
         let (mut peer, _) = listener.accept().unwrap();
-        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
         peer.write_all(HELLO).unwrap();
 
         // Drain initial handshake + observations
         let mut buf = [0u8; 1024];
         let mut received = Vec::new();
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < deadline {
             match peer.read(&mut buf) {
                 Ok(n) if n > 0 => received.extend_from_slice(&buf[..n]),
                 _ => break,
             }
-            if received.iter().filter(|&&b| b == 0).count() >= 7 {
+            if received.iter().filter(|&&b| b == 0).count() >= 27 {
                 break;
             }
         }
-        assert!(received.iter().filter(|&&b| b == 0).count() >= 7);
+        assert!(received.iter().filter(|&&b| b == 0).count() >= 27);
 
         // Emit rapid 40 Hz updates (every 25ms) simulating gas/revs
         let start = Instant::now();
@@ -1090,7 +1774,7 @@ mod tests {
         assert!(start.elapsed() < Duration::from_millis(500));
 
         let mut extra = Vec::new();
-        let read_deadline = Instant::now() + Duration::from_millis(200);
+        let read_deadline = Instant::now() + Duration::from_millis(250);
         peer.set_read_timeout(Some(Duration::from_millis(50)))
             .unwrap();
         while Instant::now() < read_deadline {

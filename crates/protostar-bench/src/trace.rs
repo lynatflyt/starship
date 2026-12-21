@@ -1,4 +1,5 @@
 use protostar_types::{
+    vhal::{VehicleGear, VehicleLightState, VehicleTurnSignal},
     wire::{cobs_decode, crc16},
     MessageKind, KIND_HELLO, KIND_OBSERVATION, KIND_SOURCE_STATUS, MAX_ENCODED, MAX_PAYLOAD,
 };
@@ -179,6 +180,14 @@ impl WireTrace {
     }
 }
 
+fn fmt_bool_state(raw: u8, when_true: &str, when_false: &str) -> String {
+    match raw {
+        0 => when_false.to_owned(),
+        1 => when_true.to_owned(),
+        bad => format!("Invalid bool · {bad}"),
+    }
+}
+
 fn inspect(encoded: &[u8]) -> (String, Option<u16>, &'static str, String) {
     let mut decoded = [0u8; MAX_PAYLOAD + 16];
     let Ok(len) = cobs_decode(encoded, &mut decoded) else {
@@ -203,23 +212,91 @@ fn inspect(encoded: &[u8]) -> (String, Option<u16>, &'static str, String) {
                 let raw = u16::from_le_bytes([payload[2], payload[3]]);
                 detail = format!("Speed {:.2} km/h", f64::from(raw) / 100.0);
             }
-            (2, 3) => {
-                detail = match payload[2] {
-                    0 => "Driver door closed".to_owned(),
-                    1 => "Driver door open".to_owned(),
-                    bad => format!("Invalid bool · {bad}"),
-                };
-            }
+            (2, 3) => detail = fmt_bool_state(payload[2], "Driver door open", "Driver door closed"),
             (3, 4) => {
                 let raw = u16::from_le_bytes([payload[2], payload[3]]);
                 detail = format!("Engine {raw} rpm");
             }
             (4, 3) => {
-                detail = match payload[2] {
-                    0 => "Driver door unlocked".to_owned(),
-                    1 => "Driver door locked".to_owned(),
-                    bad => format!("Invalid bool · {bad}"),
+                detail = fmt_bool_state(payload[2], "Driver door locked", "Driver door unlocked")
+            }
+            (5, 6) => {
+                let raw = i32::from_le_bytes([payload[2], payload[3], payload[4], payload[5]]);
+                let label = VehicleGear::label(raw).unwrap_or("?");
+                detail = format!("Gear {label}");
+            }
+            (6, 4) => {
+                let raw = u16::from_le_bytes([payload[2], payload[3]]);
+                detail = format!("Fuel {:.1}%", f64::from(raw) / 10.0);
+            }
+            (7, 4) => {
+                let raw = u16::from_le_bytes([payload[2], payload[3]]);
+                detail = format!("EV battery {:.1}%", f64::from(raw) / 10.0);
+            }
+            (8, 3) => {
+                detail = fmt_bool_state(payload[2], "Passenger door open", "Passenger door closed")
+            }
+            (9, 3) => detail = fmt_bool_state(payload[2], "Rear L door open", "Rear L door closed"),
+            (10, 3) => {
+                detail = fmt_bool_state(payload[2], "Rear R door open", "Rear R door closed")
+            }
+            (11, 3) => detail = fmt_bool_state(payload[2], "Hood open", "Hood closed"),
+            (12, 3) => detail = fmt_bool_state(payload[2], "Trunk open", "Trunk closed"),
+            (13, 3) => {
+                detail =
+                    fmt_bool_state(payload[2], "Passenger door locked", "Passenger door unlocked")
+            }
+            (14, 3) => {
+                detail = fmt_bool_state(payload[2], "Rear L door locked", "Rear L door unlocked")
+            }
+            (15, 3) => {
+                detail = fmt_bool_state(payload[2], "Rear R door locked", "Rear R door unlocked")
+            }
+            (16, 6) => {
+                let raw = i32::from_le_bytes([payload[2], payload[3], payload[4], payload[5]]);
+                let label = match raw {
+                    VehicleTurnSignal::NONE => "Off",
+                    VehicleTurnSignal::LEFT => "Left",
+                    VehicleTurnSignal::RIGHT => "Right",
+                    VehicleTurnSignal::BOTH => "Both",
+                    _ => "Invalid",
                 };
+                detail = format!("Turn signal {label}");
+            }
+            (17, 3) => detail = fmt_bool_state(payload[2], "Hazards ACTIVE", "Hazards off"),
+            (18, 6) => {
+                let raw = i32::from_le_bytes([payload[2], payload[3], payload[4], payload[5]]);
+                let label = match raw {
+                    VehicleLightState::OFF => "Off",
+                    VehicleLightState::ON => "On",
+                    VehicleLightState::DAYTIME_RUNNING => "DRL",
+                    _ => "Invalid",
+                };
+                detail = format!("Headlights {label}");
+            }
+            (19, 4) => {
+                let raw = i16::from_le_bytes([payload[2], payload[3]]);
+                detail = format!("HVAC Driver {:.1} °C", f64::from(raw) / 10.0);
+            }
+            (20, 4) => {
+                let raw = i16::from_le_bytes([payload[2], payload[3]]);
+                detail = format!("HVAC Passenger {:.1} °C", f64::from(raw) / 10.0);
+            }
+            (21, 4) => {
+                let raw = u16::from_le_bytes([payload[2], payload[3]]);
+                detail = format!("Tire FL {:.1} kPa", f64::from(raw) / 10.0);
+            }
+            (22, 4) => {
+                let raw = u16::from_le_bytes([payload[2], payload[3]]);
+                detail = format!("Tire FR {:.1} kPa", f64::from(raw) / 10.0);
+            }
+            (23, 4) => {
+                let raw = u16::from_le_bytes([payload[2], payload[3]]);
+                detail = format!("Tire RL {:.1} kPa", f64::from(raw) / 10.0);
+            }
+            (24, 4) => {
+                let raw = u16::from_le_bytes([payload[2], payload[3]]);
+                detail = format!("Tire RR {:.1} kPa", f64::from(raw) / 10.0);
             }
             _ => {}
         }

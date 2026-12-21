@@ -26,20 +26,26 @@ pub const MAX_STATUS_ITEMS: usize = 8;
 pub const MAX_ITEM_KEY_LEN: usize = 48;
 pub const MAX_ITEM_VALUE_LEN: usize = 96;
 
-pub const MAX_FRAME_WIDTH: u32 = 1024;
-pub const MAX_FRAME_HEIGHT: u32 = 1024;
+pub const MAX_FRAME_WIDTH: u32 = 2048;
+pub const MAX_FRAME_HEIGHT: u32 = 1536;
+/// Raw uncompressed frames stay bounded to 1024x1024 (4 MiB) so raw RGBA cannot saturate 1 Gbps.
+/// Higher-resolution cluster slots (> 1024 px) must use compressed JPEG/PNG (or future H.264).
+pub const MAX_RAW_FRAME_WIDTH: u32 = 1024;
+pub const MAX_RAW_FRAME_HEIGHT: u32 = 1024;
 /// Maximum raw uncompressed frame payload size (1024x1024 RGBA8888 = 4 MiB).
 pub const MAX_FRAME_RAW_BYTES: usize =
-    (MAX_FRAME_WIDTH as usize) * (MAX_FRAME_HEIGHT as usize) * 4;
-/// Maximum compressed PNG/JPEG frame payload size (512 KiB).
-pub const MAX_FRAME_ENCODED_BYTES: usize = 512 * 1024;
+    (MAX_RAW_FRAME_WIDTH as usize) * (MAX_RAW_FRAME_HEIGHT as usize) * 4;
+/// Maximum compressed PNG/JPEG frame payload size (1 MiB for high-res up to 2048x1536).
+pub const MAX_FRAME_ENCODED_BYTES: usize = 1024 * 1024;
 pub const MAX_FRAME_FPS: u8 = 30;
 pub const DEFAULT_FRAME_FPS: u8 = 15;
+pub const DEFAULT_CREDIT_WINDOW: u16 = 3;
+pub const MAX_CREDIT_WINDOW: u16 = 4;
 
 pub const MAX_BOARD_FRAME_BYTES: usize = MAX_FRAME_RAW_BYTES + 1024;
 pub const MAX_PRESENTATION_BYTES: usize = MAX_FRAME_RAW_BYTES + 4096;
 
-const FRAME_BINARY_HEADER_SIZE: usize = 16;
+const FRAME_BINARY_HEADER_SIZE: usize = 24;
 const PNG_MAGIC: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
 const PNG_MIN_IHDR_LEN: usize = 33; // 8-byte sig + 4-byte len + 4-byte "IHDR" + 13-byte body + 4-byte CRC
 
@@ -129,6 +135,27 @@ fn default_frame_fps() -> u8 {
     DEFAULT_FRAME_FPS
 }
 
+fn default_credit_window() -> u16 {
+    DEFAULT_CREDIT_WINDOW
+}
+
+fn default_supported_formats() -> Vec<FrameFormat> {
+    vec![
+        FrameFormat::Jpeg,
+        FrameFormat::Png,
+        FrameFormat::Rgba8888,
+        FrameFormat::Rgb888,
+    ]
+}
+
+fn default_max_fps() -> u8 {
+    MAX_FRAME_FPS
+}
+
+fn default_max_frame_bytes() -> u32 {
+    MAX_FRAME_ENCODED_BYTES as u32
+}
+
 fn invalid_data(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.into())
 }
@@ -180,6 +207,10 @@ pub enum FrameFormat {
 }
 
 impl FrameFormat {
+    pub fn is_raw(self) -> bool {
+        matches!(self, Self::Rgba8888 | Self::Rgb888)
+    }
+
     pub fn to_u8(self) -> u8 {
         self as u8
     }
@@ -200,6 +231,171 @@ impl FrameFormat {
             Self::Rgb888 => "rgb888",
             Self::Png => "png",
             Self::Jpeg => "jpeg",
+        }
+    }
+}
+
+/// Cluster-authoritative viewport geometry & codec capabilities for the Right-50% `ClusterWidget` slot.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SlotGeometry {
+    /// Physical backing pixel dimensions of the widget slot.
+    pub physical_width: u32,
+    pub physical_height: u32,
+    /// Logical (DPI-independent) dimensions for readable typography/layout scaling.
+    pub logical_width: u32,
+    pub logical_height: u32,
+    /// Device pixel ratio in fixed-point hundredths (`100` = 1.0x, `150` = 1.5x, `200` = 2.0x).
+    pub scale_x100: u16,
+    /// Safe inset margins `[top, right, bottom, left]` in logical pixels (e.g., curved cluster bezel).
+    #[serde(default)]
+    pub safe_insets: [u16; 4],
+    /// Supported pixel/codec formats in Cluster preference order.
+    #[serde(default = "default_supported_formats")]
+    pub supported_formats: Vec<FrameFormat>,
+    /// Maximum frame rate Cluster will accept for this slot.
+    #[serde(default = "default_max_fps")]
+    pub max_fps: u8,
+    /// Maximum encoded frame byte budget Cluster will accept.
+    #[serde(default = "default_max_frame_bytes")]
+    pub max_frame_bytes: u32,
+}
+
+impl SlotGeometry {
+    /// Fallback geometry used before `starship-shell` reports its live display dimensions.
+    pub fn default_cluster_slot() -> Self {
+        Self {
+            physical_width: 640,
+            physical_height: 480,
+            logical_width: 640,
+            logical_height: 480,
+            scale_x100: 100,
+            safe_insets: [0, 0, 0, 0],
+            supported_formats: default_supported_formats(),
+            max_fps: MAX_FRAME_FPS,
+            max_frame_bytes: MAX_FRAME_ENCODED_BYTES as u32,
+        }
+    }
+
+    pub fn from_logical_and_scale(logical_width: u32, logical_height: u32, scale_x100: u16) -> Self {
+        let clamped_scale = scale_x100.clamp(50, 400);
+        let lw = logical_width.clamp(1, MAX_FRAME_WIDTH);
+        let lh = logical_height.clamp(1, MAX_FRAME_HEIGHT);
+        let pw = ((u64::from(lw) * u64::from(clamped_scale) + 50) / 100)
+            .clamp(1, u64::from(MAX_FRAME_WIDTH)) as u32;
+        let ph = ((u64::from(lh) * u64::from(clamped_scale) + 50) / 100)
+            .clamp(1, u64::from(MAX_FRAME_HEIGHT)) as u32;
+        Self {
+            physical_width: pw,
+            physical_height: ph,
+            logical_width: lw,
+            logical_height: lh,
+            scale_x100: clamped_scale,
+            safe_insets: [0, 0, 0, 0],
+            supported_formats: default_supported_formats(),
+            max_fps: MAX_FRAME_FPS,
+            max_frame_bytes: MAX_FRAME_ENCODED_BYTES as u32,
+        }
+    }
+
+    pub fn validate(&self) -> io::Result<()> {
+        if self.physical_width == 0 || self.physical_width > MAX_FRAME_WIDTH {
+            return Err(invalid_data(format!(
+                "slot physical_width {} outside 1..={MAX_FRAME_WIDTH}",
+                self.physical_width
+            )));
+        }
+        if self.physical_height == 0 || self.physical_height > MAX_FRAME_HEIGHT {
+            return Err(invalid_data(format!(
+                "slot physical_height {} outside 1..={MAX_FRAME_HEIGHT}",
+                self.physical_height
+            )));
+        }
+        if self.logical_width == 0 || self.logical_width > MAX_FRAME_WIDTH {
+            return Err(invalid_data(format!(
+                "slot logical_width {} outside 1..={MAX_FRAME_WIDTH}",
+                self.logical_width
+            )));
+        }
+        if self.logical_height == 0 || self.logical_height > MAX_FRAME_HEIGHT {
+            return Err(invalid_data(format!(
+                "slot logical_height {} outside 1..={MAX_FRAME_HEIGHT}",
+                self.logical_height
+            )));
+        }
+        if !(50..=400).contains(&self.scale_x100) {
+            return Err(invalid_data(format!(
+                "slot scale_x100 {} outside 50..=400",
+                self.scale_x100
+            )));
+        }
+        if self.supported_formats.is_empty() || self.supported_formats.len() > 8 {
+            return Err(invalid_data("slot supported_formats must have 1..=8 entries"));
+        }
+        if self.max_fps == 0 || self.max_fps > MAX_FRAME_FPS {
+            return Err(invalid_data(format!(
+                "slot max_fps {} outside 1..={MAX_FRAME_FPS}",
+                self.max_fps
+            )));
+        }
+        if self.max_frame_bytes == 0 || self.max_frame_bytes as usize > MAX_FRAME_RAW_BYTES {
+            return Err(invalid_data(format!(
+                "slot max_frame_bytes {} out of bounds",
+                self.max_frame_bytes
+            )));
+        }
+        Ok(())
+    }
+
+    /// Negotiate the exact stream contract for an app's requested mode against this cluster slot.
+    ///
+    /// - Keeps requested dimensions if they already fit within the slot & format cap, or clamps
+    ///   them cleanly to the slot's physical resolution (and raw uncompressed caps).
+    /// - For high-res slots (`> 1024px`) where the app requested a raw format, upgrades to `Jpeg`
+    ///   if supported by the slot (or clamps raw bounds to `MAX_RAW_FRAME_*`).
+    pub fn negotiate_mode(&self, requested: WidgetPayloadMode) -> WidgetPayloadMode {
+        match requested {
+            WidgetPayloadMode::StructuredCard => WidgetPayloadMode::StructuredCard,
+            WidgetPayloadMode::FrameStream {
+                max_width,
+                max_height,
+                format,
+                max_fps,
+            } => {
+                let mut negotiated_format = if self.supported_formats.contains(&format) {
+                    format
+                } else {
+                    self.supported_formats
+                        .first()
+                        .copied()
+                        .unwrap_or(FrameFormat::Jpeg)
+                };
+                let target_w = max_width.min(self.physical_width).clamp(1, MAX_FRAME_WIDTH);
+                let target_h = max_height.min(self.physical_height).clamp(1, MAX_FRAME_HEIGHT);
+
+                let (final_w, final_h) = if negotiated_format.is_raw()
+                    && (target_w > MAX_RAW_FRAME_WIDTH || target_h > MAX_RAW_FRAME_HEIGHT)
+                {
+                    if self.supported_formats.contains(&FrameFormat::Jpeg) {
+                        negotiated_format = FrameFormat::Jpeg;
+                        (target_w, target_h)
+                    } else {
+                        (
+                            target_w.min(MAX_RAW_FRAME_WIDTH),
+                            target_h.min(MAX_RAW_FRAME_HEIGHT),
+                        )
+                    }
+                } else {
+                    (target_w, target_h)
+                };
+
+                WidgetPayloadMode::FrameStream {
+                    max_width: final_w,
+                    max_height: final_h,
+                    format: negotiated_format,
+                    max_fps: max_fps.min(self.max_fps).clamp(1, MAX_FRAME_FPS),
+                }
+            }
         }
     }
 }
@@ -227,17 +423,22 @@ impl WidgetPayloadMode {
             Self::FrameStream {
                 max_width,
                 max_height,
-                format: _,
+                format,
                 max_fps,
             } => {
-                if max_width == 0 || max_width > MAX_FRAME_WIDTH {
+                let (w_cap, h_cap) = if format.is_raw() {
+                    (MAX_RAW_FRAME_WIDTH, MAX_RAW_FRAME_HEIGHT)
+                } else {
+                    (MAX_FRAME_WIDTH, MAX_FRAME_HEIGHT)
+                };
+                if max_width == 0 || max_width > w_cap {
                     return Err(invalid_data(format!(
-                        "max_width {max_width} outside 1..={MAX_FRAME_WIDTH}"
+                        "max_width {max_width} outside 1..={w_cap} for {format:?}"
                     )));
                 }
-                if max_height == 0 || max_height > MAX_FRAME_HEIGHT {
+                if max_height == 0 || max_height > h_cap {
                     return Err(invalid_data(format!(
-                        "max_height {max_height} outside 1..={MAX_FRAME_HEIGHT}"
+                        "max_height {max_height} outside 1..={h_cap} for {format:?}"
                     )));
                 }
                 if max_fps == 0 || max_fps > MAX_FRAME_FPS {
@@ -346,21 +547,28 @@ pub struct FramePayload {
     pub width: u32,
     pub height: u32,
     pub format: FrameFormat,
+    /// Monotonic per-session frame sequence number (echoed in `FrameAck`).
+    pub seq: u64,
     pub data: Vec<u8>,
 }
 
 impl FramePayload {
     pub fn validate(&self) -> io::Result<()> {
-        if self.width == 0 || self.width > MAX_FRAME_WIDTH {
+        let (w_cap, h_cap) = if self.format.is_raw() {
+            (MAX_RAW_FRAME_WIDTH, MAX_RAW_FRAME_HEIGHT)
+        } else {
+            (MAX_FRAME_WIDTH, MAX_FRAME_HEIGHT)
+        };
+        if self.width == 0 || self.width > w_cap {
             return Err(invalid_data(format!(
-                "frame width {} outside 1..={MAX_FRAME_WIDTH}",
-                self.width
+                "frame width {} outside 1..={w_cap} for {:?}",
+                self.width, self.format
             )));
         }
-        if self.height == 0 || self.height > MAX_FRAME_HEIGHT {
+        if self.height == 0 || self.height > h_cap {
             return Err(invalid_data(format!(
-                "frame height {} outside 1..={MAX_FRAME_HEIGHT}",
-                self.height
+                "frame height {} outside 1..={h_cap} for {:?}",
+                self.height, self.format
             )));
         }
         if self.data.is_empty() {
@@ -472,6 +680,7 @@ impl FramePayload {
         out.push(self.format.to_u8());
         out.extend_from_slice(&[0u8; 3]);
         out.extend_from_slice(&data_len.to_be_bytes());
+        out.extend_from_slice(&self.seq.to_be_bytes());
         out.extend_from_slice(&self.data);
         Ok(out)
     }
@@ -485,6 +694,7 @@ impl FramePayload {
         let format = FrameFormat::from_u8(bytes[8])
             .ok_or_else(|| invalid_data(format!("unknown frame format tag {}", bytes[8])))?;
         let data_len = u32::from_be_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]) as usize;
+        let seq = u64::from_be_bytes(bytes[16..24].try_into().unwrap());
         if bytes.len() != FRAME_BINARY_HEADER_SIZE + data_len {
             return Err(invalid_data("frame binary payload length mismatch"));
         }
@@ -492,6 +702,7 @@ impl FramePayload {
             width,
             height,
             format,
+            seq,
             data: bytes[FRAME_BINARY_HEADER_SIZE..].to_vec(),
         };
         frame.validate()?;
@@ -526,6 +737,22 @@ pub enum HostEvent {
     Approved {
         session_id: u64,
         mode: WidgetPayloadMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        geometry: Option<SlotGeometry>,
+        #[serde(default = "default_credit_window")]
+        credit_window: u16,
+    },
+    /// Emitted when Cluster resizes or changes display scaling during an active session.
+    Reconfigure {
+        session_id: u64,
+        mode: WidgetPayloadMode,
+        geometry: SlotGeometry,
+    },
+    /// Flow-control acknowledgment emitted by Cluster once a Mode B frame is accepted/presented.
+    FrameAck {
+        session_id: u64,
+        seq: u64,
+        credits: u16,
     },
     /// Emitted once the first validated card or frame has been presented by Cluster.
     Presented {
@@ -589,6 +816,20 @@ pub enum BoardControlEvent {
     Approved {
         session_id: u64,
         mode: WidgetPayloadMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        geometry: Option<SlotGeometry>,
+        #[serde(default = "default_credit_window")]
+        credit_window: u16,
+    },
+    Reconfigure {
+        session_id: u64,
+        mode: WidgetPayloadMode,
+        geometry: SlotGeometry,
+    },
+    FrameAck {
+        session_id: u64,
+        seq: u64,
+        credits: u16,
     },
     Denied {
         session_id: u64,
@@ -625,6 +866,30 @@ impl BoardFrameKind {
             _ => None,
         }
     }
+}
+
+/// Reverse-direction status report sent from `starship-shell` back to Cluster `starshipd`
+/// over the bidirectional `STARSHIP_CLUSTER_WIDGET_STATE_SOCKET`.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ShellReport {
+    SlotGeometry { geometry: SlotGeometry },
+    FramePresented { seq: u64 },
+}
+
+pub fn encode_shell_report(report: &ShellReport) -> io::Result<Vec<u8>> {
+    if let ShellReport::SlotGeometry { geometry } = report {
+        geometry.validate()?;
+    }
+    encode_control(report)
+}
+
+pub fn decode_shell_report_body(body: &[u8]) -> io::Result<ShellReport> {
+    let report: ShellReport = decode_control(body)?;
+    if let ShellReport::SlotGeometry { ref geometry } = report {
+        geometry.validate()?;
+    }
+    Ok(report)
 }
 
 /// Local trusted presentation update sent from Cluster `starshipd` to `starship-shell`
@@ -987,6 +1252,7 @@ mod tests {
             width: 16,
             height: 8,
             format: FrameFormat::Rgba8888,
+            seq: 1,
             data: vec![0xaa; 16 * 8 * 4],
         };
         let mode = WidgetPayloadMode::FrameStream {
@@ -1010,15 +1276,27 @@ mod tests {
             width: MAX_FRAME_WIDTH + 1,
             height: 1,
             format: FrameFormat::Png,
+            seq: 2,
             data: make_png_header(MAX_FRAME_WIDTH + 1, 1),
         };
         assert!(too_wide.validate().is_err());
+
+        // High-res JPEG up to 2048x1536 accepted; raw RGBA above 1024x1024 rejected.
+        let hi_res_jpeg = FramePayload {
+            width: 1920,
+            height: 1080,
+            format: FrameFormat::Jpeg,
+            seq: 3,
+            data: make_jpeg_header(0xc0, 1920, 1080),
+        };
+        assert!(hi_res_jpeg.validate().is_ok());
 
         // Valid PNG with matching IHDR dimensions accepted.
         let ok_png = FramePayload {
             width: 256,
             height: 128,
             format: FrameFormat::Png,
+            seq: 4,
             data: make_png_header(256, 128),
         };
         assert!(ok_png.validate().is_ok());
@@ -1030,6 +1308,7 @@ mod tests {
             width: 256,
             height: 256,
             format: FrameFormat::Png,
+            seq: 5,
             data: huge_png,
         };
         assert!(over_png.validate().is_err());
@@ -1039,6 +1318,7 @@ mod tests {
             width: 32,
             height: 32,
             format: FrameFormat::Png,
+            seq: 6,
             data: b"\x7fELFnot_a_png".to_vec(),
         };
         assert!(bogus_png.validate().is_err());
@@ -1048,6 +1328,7 @@ mod tests {
             width: 64,
             height: 48,
             format: FrameFormat::Jpeg,
+            seq: 7,
             data: make_jpeg_header(0xc0, 64, 48),
         };
         assert!(ok_jpeg.validate().is_ok());
@@ -1055,6 +1336,7 @@ mod tests {
             width: 320,
             height: 240,
             format: FrameFormat::Jpeg,
+            seq: 8,
             data: make_jpeg_header(0xc2, 320, 240),
         };
         assert!(ok_prog_jpeg.validate().is_ok());
@@ -1064,6 +1346,7 @@ mod tests {
             width: 4,
             height: 4,
             format: FrameFormat::Rgba8888,
+            seq: 9,
             data: vec![0; 12],
         };
         assert!(short_rgba.validate().is_err());
@@ -1073,6 +1356,7 @@ mod tests {
             width: 400,
             height: 200,
             format: FrameFormat::Rgba8888,
+            seq: 10,
             data: vec![0; 400 * 200 * 4],
         };
         assert!(exceeds_mode.validate_against_mode(mode).is_err());
@@ -1088,6 +1372,7 @@ mod tests {
             width: 1,
             height: 1,
             format: FrameFormat::Png,
+            seq: 1,
             data: make_png_header(16384, 16384),
         };
         assert!(png_bomb.validate().is_err());
@@ -1097,6 +1382,7 @@ mod tests {
             width: 32,
             height: 32,
             format: FrameFormat::Png,
+            seq: 2,
             data: make_png_header(512, 512),
         };
         let small_png_mode = WidgetPayloadMode::FrameStream {
@@ -1112,6 +1398,7 @@ mod tests {
             width: 16,
             height: 16,
             format: FrameFormat::Png,
+            seq: 3,
             data: PNG_MAGIC.to_vec(),
         };
         assert!(png_trunc.validate().is_err());
@@ -1121,6 +1408,7 @@ mod tests {
             width: 1,
             height: 1,
             format: FrameFormat::Jpeg,
+            seq: 4,
             data: make_jpeg_header(0xc0, 8192, 8192),
         };
         assert!(jpeg_bomb.validate().is_err());
@@ -1130,6 +1418,7 @@ mod tests {
             width: 32,
             height: 32,
             format: FrameFormat::Jpeg,
+            seq: 5,
             data: make_jpeg_header(0xc0, 256, 256),
         };
         let small_jpeg_mode = WidgetPayloadMode::FrameStream {
@@ -1145,6 +1434,7 @@ mod tests {
             width: 16,
             height: 16,
             format: FrameFormat::Jpeg,
+            seq: 6,
             data: vec![0xff, 0xd8, 0xff, 0xe0, 0x00, 0x04, 0x00, 0x00, 0xff, 0xd9],
         };
         assert!(jpeg_no_sof.validate().is_err());
@@ -1169,6 +1459,7 @@ mod tests {
                     width: 4,
                     height: 2,
                     format: FrameFormat::Rgb888,
+                    seq: 77,
                     data: vec![0x42; 4 * 2 * 3],
                 },
             },
@@ -1205,5 +1496,76 @@ mod tests {
         }
         .validate()
         .is_err());
+    }
+
+    #[test]
+    fn slot_geometry_negotiation_and_shell_report_roundtrip() {
+        let geom = SlotGeometry::from_logical_and_scale(640, 480, 200);
+        assert_eq!(geom.physical_width, 1280);
+        assert_eq!(geom.physical_height, 960);
+        assert!(geom.validate().is_ok());
+
+        // Requesting high-res JPEG gets locked to exact 1280x960 slot dimensions.
+        let negotiated = geom.negotiate_mode(WidgetPayloadMode::FrameStream {
+            max_width: 2048,
+            max_height: 1536,
+            format: FrameFormat::Jpeg,
+            max_fps: 30,
+        });
+        assert_eq!(
+            negotiated,
+            WidgetPayloadMode::FrameStream {
+                max_width: 1280,
+                max_height: 960,
+                format: FrameFormat::Jpeg,
+                max_fps: 30,
+            }
+        );
+
+        // Requesting small raw RGBA stays within requested size.
+        let small_raw = geom.negotiate_mode(WidgetPayloadMode::FrameStream {
+            max_width: 320,
+            max_height: 240,
+            format: FrameFormat::Rgba8888,
+            max_fps: 15,
+        });
+        assert_eq!(
+            small_raw,
+            WidgetPayloadMode::FrameStream {
+                max_width: 320,
+                max_height: 240,
+                format: FrameFormat::Rgba8888,
+                max_fps: 15,
+            }
+        );
+
+        // ShellReport roundtrip for SlotGeometry and FramePresented.
+        for report in [
+            ShellReport::SlotGeometry {
+                geometry: geom.clone(),
+            },
+            ShellReport::FramePresented { seq: 42 },
+        ] {
+            let wire = encode_shell_report(&report).unwrap();
+            let decoded = decode_shell_report_body(&wire[4..]).unwrap();
+            assert_eq!(decoded, report);
+        }
+
+        // Reconfigure and FrameAck control roundtrip.
+        let reconf = HostEvent::Reconfigure {
+            session_id: 9,
+            mode: negotiated,
+            geometry: geom,
+        };
+        let reconf_wire = encode_control(&reconf).unwrap();
+        assert_eq!(decode_control::<HostEvent>(&reconf_wire[4..]).unwrap(), reconf);
+
+        let ack = HostEvent::FrameAck {
+            session_id: 9,
+            seq: 42,
+            credits: 1,
+        };
+        let ack_wire = encode_control(&ack).unwrap();
+        assert_eq!(decode_control::<HostEvent>(&ack_wire[4..]).unwrap(), ack);
     }
 }

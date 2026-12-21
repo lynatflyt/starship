@@ -2,13 +2,43 @@
   "local": {
     "0": {
       "read": {
-        "signals": ["vehicle.speed", "doors.driver.ajar", "engine.rpm", "doors.driver.locked"]
+        "signals": [
+          "vehicle.speed",
+          "engine.rpm",
+          "doors.driver.ajar",
+          "doors.driver.locked",
+          "doors.ajar",
+          "doors.locked",
+          "transmission.gear",
+          "fuel.level",
+          "ev.battery_level",
+          "hvac.temperature_set",
+          "lights.turn_signal",
+          "lights.hazard",
+          "lights.headlights",
+          "tires.pressure"
+        ]
       },
       "commands": ["set_cabin_temperature"]
     },
     "10007": {
       "read": {
-        "signals": ["vehicle.speed", "doors.driver.ajar", "engine.rpm", "doors.driver.locked"]
+        "signals": [
+          "vehicle.speed",
+          "engine.rpm",
+          "doors.driver.ajar",
+          "doors.driver.locked",
+          "doors.ajar",
+          "doors.locked",
+          "transmission.gear",
+          "fuel.level",
+          "ev.battery_level",
+          "hvac.temperature_set",
+          "lights.turn_signal",
+          "lights.hazard",
+          "lights.headlights",
+          "tires.pressure"
+        ]
       }
     }
   },
@@ -16,7 +46,22 @@
     "uid": 0,
     "grant": {
       "read": {
-        "signals": ["vehicle.speed", "doors.driver.ajar", "engine.rpm", "doors.driver.locked"]
+        "signals": [
+          "vehicle.speed",
+          "engine.rpm",
+          "doors.driver.ajar",
+          "doors.driver.locked",
+          "doors.ajar",
+          "doors.locked",
+          "transmission.gear",
+          "fuel.level",
+          "ev.battery_level",
+          "hvac.temperature_set",
+          "lights.turn_signal",
+          "lights.hazard",
+          "lights.headlights",
+          "tires.pressure"
+        ]
       }
     }
   }

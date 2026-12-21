@@ -68,6 +68,9 @@ public:
     void setWidgetIdle();
     void setWidgetCard(QString widgetId, QString cardKind, QVariantMap cardData);
     void setWidgetFrame(QString widgetId, quint64 seq, int width, int height);
+    Q_INVOKABLE void reportSlotGeometry(int logicalWidth, int logicalHeight, double devicePixelRatio);
+
+    void setGeometryCallback(void (*cb)(void *, uint32_t, uint32_t, uint16_t), void *ctx);
 
 signals:
     void changed();
@@ -82,4 +85,9 @@ private:
     quint64 m_widgetFrameSeq = 0;
     int m_widgetFrameWidth = 0;
     int m_widgetFrameHeight = 0;
+    uint32_t m_lastReportedW = 0;
+    uint32_t m_lastReportedH = 0;
+    uint16_t m_lastReportedScale = 0;
+    void (*m_geometryCb)(void *, uint32_t, uint32_t, uint16_t) = nullptr;
+    void *m_geometryCtx = nullptr;
 };

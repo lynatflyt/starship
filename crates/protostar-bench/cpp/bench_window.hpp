@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QMainWindow>
+#include <QMap>
 #include <QString>
 #include <cstdint>
 
@@ -12,6 +13,7 @@ class QPlainTextEdit;
 class QPushButton;
 class QSlider;
 class QSpinBox;
+class QTabWidget;
 class QTableWidget;
 class QTimer;
 class QWidget;
@@ -36,6 +38,11 @@ private slots:
 
 private:
     void applyTheme();
+    QWidget *buildDriveTab();
+    QWidget *buildDoorsTab();
+    QWidget *buildWarningsTab();
+    QWidget *buildClimateTiresTab();
+    QWidget *buildLinkFaultsTab();
     void scheduleDriveEmit();
     void sendCommand(const QString &jsonCmd, const QString &okMessage, bool refreshNow = true);
     void setChipTone(QLabel *label, const QString &text, const QString &tone);
@@ -57,38 +64,80 @@ private:
     QLabel *m_receiverDesc = nullptr;
     QLabel *m_adapterLabel = nullptr;
 
+    // Top summary meter cards
     QLabel *m_speedStatus = nullptr;
     QLabel *m_speedValue = nullptr;
-    QLabel *m_doorStatus = nullptr;
-    QLabel *m_doorValue = nullptr;
     QLabel *m_rpmStatus = nullptr;
     QLabel *m_rpmValue = nullptr;
-    QLabel *m_lockStatus = nullptr;
-    QLabel *m_lockValue = nullptr;
+    QLabel *m_gearStatus = nullptr;
+    QLabel *m_gearValue = nullptr;
+    QLabel *m_doorsStatus = nullptr;
+    QLabel *m_doorsValue = nullptr;
+    QLabel *m_warningsStatus = nullptr;
+    QLabel *m_warningsValue = nullptr;
+    QLabel *m_energyStatus = nullptr;
+    QLabel *m_energyValue = nullptr;
 
+    // Drive tab
     QDoubleSpinBox *m_speedSpin = nullptr;
     QSlider *m_speedSlider = nullptr;
     QPushButton *m_sendSpeedBtn = nullptr;
     QSpinBox *m_rpmSpin = nullptr;
     QSlider *m_rpmSlider = nullptr;
     QPushButton *m_sendRpmBtn = nullptr;
+    QMap<int, QPushButton *> m_gearButtons;
+    QDoubleSpinBox *m_fuelSpin = nullptr;
+    QSlider *m_fuelSlider = nullptr;
+    QDoubleSpinBox *m_evSpin = nullptr;
+    QSlider *m_evSlider = nullptr;
 
-    QPushButton *m_doorOpenBtn = nullptr;
-    QPushButton *m_doorClosedBtn = nullptr;
-    QPushButton *m_lockLockedBtn = nullptr;
-    QPushButton *m_lockUnlockedBtn = nullptr;
+    // Doors & Locks tab
+    struct TogglePair {
+        QPushButton *onBtn = nullptr;
+        QPushButton *offBtn = nullptr;
+    };
+    TogglePair m_doorDriver;
+    TogglePair m_doorPassenger;
+    TogglePair m_doorRearLeft;
+    TogglePair m_doorRearRight;
+    TogglePair m_doorHood;
+    TogglePair m_doorRear;
+    TogglePair m_lockDriver;
+    TogglePair m_lockPassenger;
+    TogglePair m_lockRearLeft;
+    TogglePair m_lockRearRight;
 
+    // Warnings & Lights tab
+    QMap<int, QPushButton *> m_turnButtons;
+    TogglePair m_hazardToggle;
+    QMap<int, QPushButton *> m_headlightButtons;
+
+    // Climate & Tires tab
+    QDoubleSpinBox *m_hvacDriverSpin = nullptr;
+    QSlider *m_hvacDriverSlider = nullptr;
+    QDoubleSpinBox *m_hvacPassengerSpin = nullptr;
+    QSlider *m_hvacPassengerSlider = nullptr;
+    QDoubleSpinBox *m_tireFlSpin = nullptr;
+    QSlider *m_tireFlSlider = nullptr;
+    QDoubleSpinBox *m_tireFrSpin = nullptr;
+    QSlider *m_tireFrSlider = nullptr;
+    QDoubleSpinBox *m_tireRlSpin = nullptr;
+    QSlider *m_tireRlSlider = nullptr;
+    QDoubleSpinBox *m_tireRrSpin = nullptr;
+    QSlider *m_tireRrSlider = nullptr;
+
+    // Link & Faults tab
     QCheckBox *m_periodicCheck = nullptr;
     QCheckBox *m_sourceReadyCheck = nullptr;
     QCheckBox *m_linkUpCheck = nullptr;
     QCheckBox *m_fragmentCheck = nullptr;
-
     QPushButton *m_heartbeatBtn = nullptr;
     QPushButton *m_attachBtn = nullptr;
     QComboBox *m_faultCombo = nullptr;
     QPushButton *m_injectBtn = nullptr;
     QLabel *m_feedbackLabel = nullptr;
 
+    // Wire Monitor & Diagnostics
     QComboBox *m_filterCombo = nullptr;
     QPushButton *m_freezeBtn = nullptr;
     QTableWidget *m_packetTable = nullptr;
@@ -110,6 +159,7 @@ private:
     qint64 m_lastDriveEmitMs = 0;
     qint64 m_lastSpeedSliderMs = 0;
     qint64 m_lastRpmSliderMs = 0;
+    qint64 m_lastAuxControlMs = 0;
     bool m_attached = false;
     bool m_frozen = false;
     qint64 m_selectedPacketId = -1;

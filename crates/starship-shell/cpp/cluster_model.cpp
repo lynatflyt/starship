@@ -20,8 +20,11 @@
 
 namespace {
 
-constexpr int kMaxFrameDim = 1024;
-constexpr size_t kMaxEncodedBytes = 512u * 1024u;
+constexpr uint32_t kMaxFrameWidth = 2048u;
+constexpr uint32_t kMaxFrameHeight = 1536u;
+constexpr uint32_t kMaxRawFrameWidth = 1024u;
+constexpr uint32_t kMaxRawFrameHeight = 1024u;
+constexpr size_t kMaxEncodedBytes = 1024u * 1024u;
 constexpr uint8_t kFormatRgba8888 = 0;
 constexpr uint8_t kFormatRgb888 = 1;
 constexpr uint8_t kFormatPng = 2;
@@ -120,8 +123,8 @@ bool validateEncodedHeaderMatches(
 ) {
     if (!data || dataLen == 0u || dataLen > kMaxEncodedBytes ||
         width == 0u || height == 0u ||
-        width > static_cast<uint32_t>(kMaxFrameDim) ||
-        height > static_cast<uint32_t>(kMaxFrameDim)) {
+        width > kMaxFrameWidth ||
+        height > kMaxFrameHeight) {
         return false;
     }
     uint32_t encodedW = 0u;
@@ -163,7 +166,8 @@ public:
         if (size) {
             *size = img.size();
         }
-        if (requestedSize.width() > 0 && requestedSize.height() > 0) {
+        if (requestedSize.width() > 0 && requestedSize.height() > 0 &&
+            requestedSize != img.size()) {
             return img.scaled(requestedSize, Qt::KeepAspectRatio, Qt::SmoothTransformation);
         }
         return img;
@@ -198,8 +202,8 @@ QImage decodeValidatedImage(
     size_t dataLen
 ) {
     if (!data || dataLen == 0 || width == 0 || height == 0 ||
-        width > static_cast<uint32_t>(kMaxFrameDim) ||
-        height > static_cast<uint32_t>(kMaxFrameDim)) {
+        width > kMaxFrameWidth ||
+        height > kMaxFrameHeight) {
         return {};
     }
 
@@ -208,6 +212,9 @@ QImage decodeValidatedImage(
 
     switch (format) {
     case kFormatRgba8888: {
+        if (width > kMaxRawFrameWidth || height > kMaxRawFrameHeight) {
+            return {};
+        }
         const size_t expected = static_cast<size_t>(width) * static_cast<size_t>(height) * 4u;
         if (dataLen != expected) {
             return {};
@@ -215,6 +222,9 @@ QImage decodeValidatedImage(
         return QImage(data, w, h, w * 4, QImage::Format_RGBA8888).copy();
     }
     case kFormatRgb888: {
+        if (width > kMaxRawFrameWidth || height > kMaxRawFrameHeight) {
+            return {};
+        }
         const size_t expected = static_cast<size_t>(width) * static_cast<size_t>(height) * 3u;
         if (dataLen != expected) {
             return {};
@@ -251,6 +261,8 @@ struct ClusterModelHandle {
     PendingWidgetUpdate pendingWidget;
     quint64 nextFrameSeq = 0;
     std::shared_ptr<FrameStore> frameStore = std::make_shared<FrameStore>();
+    ClusterSlotGeometryFn geometryCb = nullptr;
+    void *geometryCtx = nullptr;
 };
 
 ClusterModel::ClusterModel(QObject *parent) : QObject(parent) {}
@@ -286,8 +298,48 @@ void ClusterModel::setWidgetFrame(QString widgetId, quint64 seq, int width, int 
     emit widgetChanged();
 }
 
+void ClusterModel::setGeometryCallback(void (*cb)(void *, uint32_t, uint32_t, uint16_t), void *ctx) {
+    m_geometryCb = cb;
+    m_geometryCtx = ctx;
+}
+
+void ClusterModel::reportSlotGeometry(int logicalWidth, int logicalHeight, double devicePixelRatio) {
+    if (logicalWidth <= 0 || logicalHeight <= 0) {
+        return;
+    }
+    const uint32_t lw = static_cast<uint32_t>(logicalWidth);
+    const uint32_t lh = static_cast<uint32_t>(logicalHeight);
+    const double dpr = (devicePixelRatio >= 0.5 && devicePixelRatio <= 4.0) ? devicePixelRatio : 1.0;
+    const uint16_t scaleX100 = static_cast<uint16_t>(dpr * 100.0 + 0.5);
+    if (lw == m_lastReportedW && lh == m_lastReportedH && scaleX100 == m_lastReportedScale) {
+        return;
+    }
+    m_lastReportedW = lw;
+    m_lastReportedH = lh;
+    m_lastReportedScale = scaleX100;
+    if (m_geometryCb) {
+        m_geometryCb(m_geometryCtx, lw, lh, scaleX100);
+    }
+}
+
 extern "C" ClusterModelHandle *cluster_model_create(void) {
     return new ClusterModelHandle();
+}
+
+extern "C" void cluster_model_set_geometry_callback(
+    ClusterModelHandle *handle,
+    ClusterSlotGeometryFn cb,
+    void *ctx
+) {
+    if (!handle) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(handle->mu);
+    handle->geometryCb = cb;
+    handle->geometryCtx = ctx;
+    if (handle->model) {
+        handle->model->setGeometryCallback(cb, ctx);
+    }
 }
 
 extern "C" bool cluster_model_update(
@@ -521,6 +573,7 @@ extern "C" int cluster_run_qt(
             break;
         }
         handle->pendingWidget.kind = PendingWidgetKind::None;
+        model.setGeometryCallback(handle->geometryCb, handle->geometryCtx);
         handle->model = &model;
     }
 

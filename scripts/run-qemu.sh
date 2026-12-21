@@ -34,10 +34,26 @@ if [ "${TARGET}" = "both" ]; then
     infotainment_pid=""
     cleanup() {
         local status=$?
-        trap - EXIT
+        trap - EXIT INT TERM
         for pid in "${cluster_pid}" "${infotainment_pid}"; do
             if [ -n "${pid}" ] && kill -0 "${pid}" 2>/dev/null; then
                 kill -TERM "${pid}" 2>/dev/null || true
+            fi
+        done
+        local deadline=$((SECONDS + 3))
+        while [ "${SECONDS}" -lt "${deadline}" ]; do
+            local alive=0
+            for pid in "${cluster_pid}" "${infotainment_pid}"; do
+                if [ -n "${pid}" ] && kill -0 "${pid}" 2>/dev/null; then
+                    alive=1
+                fi
+            done
+            [ "${alive}" -eq 0 ] && break
+            sleep 0.1
+        done
+        for pid in "${cluster_pid}" "${infotainment_pid}"; do
+            if [ -n "${pid}" ] && kill -0 "${pid}" 2>/dev/null; then
+                kill -KILL "${pid}" 2>/dev/null || true
             fi
         done
         for pid in "${cluster_pid}" "${infotainment_pid}"; do
@@ -73,7 +89,8 @@ case "${TARGET}" in
         MEMORY="${STARSHIP_QEMU_CLUSTER_MEMORY:-${STARSHIP_QEMU_MEMORY:-1024}}"
         CPUS="${STARSHIP_QEMU_CLUSTER_CPUS:-${STARSHIP_QEMU_CPUS:-2}}"
         GPU_DEVICE="${STARSHIP_QEMU_CLUSTER_GPU_DEVICE:-${STARSHIP_QEMU_GPU_DEVICE:-}}"
-        GPU_AUTO_VENUS="0"
+        GPU_AUTO_VENUS="1"
+        GPU_VENUS_HOSTMEM="256M"
         PROTOSTAR_SOCK="${STARSHIP_QEMU_PROTOSTAR_SOCK:-${QEMU_ROOT}/protostar.sock}"
         MON_SOCK="${STARSHIP_QEMU_MON_SOCK:-${PROFILE_DIR}/qemu-mon.sock}"
         VM_NAME="Starship Cluster"
@@ -94,6 +111,7 @@ case "${TARGET}" in
         CPUS="${STARSHIP_QEMU_INFOTAINMENT_CPUS:-${STARSHIP_QEMU_CPUS:-4}}"
         GPU_DEVICE="${STARSHIP_QEMU_INFOTAINMENT_GPU_DEVICE:-${STARSHIP_QEMU_GPU_DEVICE:-}}"
         GPU_AUTO_VENUS="1"
+        GPU_VENUS_HOSTMEM="256M"
         PROTOSTAR_SOCK=""
         MON_SOCK="${STARSHIP_QEMU_MON_SOCK:-${PROFILE_DIR}/qemu-mon.sock}"
         VM_NAME="Starship Infotainment"
@@ -114,6 +132,7 @@ case "${TARGET}" in
         CPUS="${STARSHIP_QEMU_CPUS:-2}"
         GPU_DEVICE="${STARSHIP_QEMU_GPU_DEVICE:-}"
         GPU_AUTO_VENUS="1"
+        GPU_VENUS_HOSTMEM="256M"
         PROTOSTAR_SOCK="${STARSHIP_QEMU_PROTOSTAR_SOCK:-${QEMU_ROOT}/protostar.sock}"
         MON_SOCK="${STARSHIP_QEMU_MON_SOCK:-${PROFILE_DIR}/qemu-mon.sock}"
         VM_NAME="Starship QEMU"
@@ -123,13 +142,13 @@ case "${TARGET}" in
         ;;
 esac
 
-DISPLAY_BACKEND="${STARSHIP_QEMU_DISPLAY:-gtk,gl=on}"
+DISPLAY_BACKEND="${STARSHIP_QEMU_DISPLAY:-gtk,gl=on,show-cursor=on}"
 
 if [ -z "${GPU_DEVICE}" ]; then
     if [ "${GPU_AUTO_VENUS}" = "1" ] \
         && [ -r /dev/udmabuf ] && [ -w /dev/udmabuf ] \
         && qemu-system-x86_64 -device virtio-gpu-gl,help 2>/dev/null | grep 'venus=' >/dev/null; then
-        GPU_DEVICE="virtio-gpu-gl,blob=on,venus=on,hostmem=256M"
+        GPU_DEVICE="virtio-gpu-gl,blob=on,venus=on,hostmem=${GPU_VENUS_HOSTMEM}"
     else
         GPU_DEVICE="virtio-gpu-gl"
     fi
@@ -157,12 +176,12 @@ mkdir -p "${QEMU_ROOT}" "${PROFILE_DIR}"
 check_stale_socket() {
     local sock="$1"
     python3 - "$sock" <<'PY'
-import errno, os, socket, sys
+import errno, os, socket, stat, sys
 
 path = sys.argv[1]
 if not os.path.lexists(path):
     sys.exit(0)
-if not os.path.stat.S_ISSOCK(os.lstat(path).st_mode):
+if not stat.S_ISSOCK(os.lstat(path).st_mode):
     sys.exit(f"Refusing to overwrite non-socket path: {path}")
 with socket.socket(socket.AF_UNIX) as probe:
     probe.settimeout(0.5)

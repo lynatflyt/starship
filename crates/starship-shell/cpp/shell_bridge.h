@@ -9,8 +9,19 @@ extern "C" {
 #endif
 
 typedef struct ClusterModelHandle ClusterModelHandle;
+typedef void (*ClusterSlotGeometryFn)(
+    void *ctx,
+    uint32_t logical_width,
+    uint32_t logical_height,
+    uint16_t scale_x100
+);
 
 ClusterModelHandle *cluster_model_create(void);
+void cluster_model_set_geometry_callback(
+    ClusterModelHandle *handle,
+    ClusterSlotGeometryFn cb,
+    void *ctx
+);
 bool cluster_model_update(
     ClusterModelHandle *handle,
     const char *feed_status,
