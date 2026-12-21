@@ -76,10 +76,10 @@ Production Cluster images strictly enforce Starship's least-privilege identity t
 ### Hardware Watchdog (`deploy/cluster-hardened/openrc/starship-watchdog`)
 
 - Arms `/dev/watchdog` (backed by RK3566 `dw_wdt` with `CONFIG_WATCHDOG_NOWAYOUT=y`).
-- Pets `/dev/watchdog` every 5 s **only** when:
-  1. `starship-vehicled` is alive **and** `/run/starship-vehicle/vehicle.sock` exists as a UNIX socket.
-  2. `starshipd` is alive **and** `/run/starship` exists.
-- After 3 consecutive health-check failures (15 s), `starship-watchdog` logs a critical fault and exits **without** writing Magic Close (`'V'`), letting the SoC hardware watchdog force a clean hardware reset.
+- Pets `/dev/watchdog` every 5 s **only** when both critical daemons pass **process-state + bounded application-level IPC probes** (`STARSHIP_WATCHDOG_PROBE_TIMEOUT=2s`):
+  1. `starship-vehicled` is running (not `SIGSTOP`/`T`/`t`/`Z`/`X` in `/proc/<pid>/stat`) **and** responds within 2 s to a length-prefixed JSON `Request::GetState` probe over `/run/starship-vehicle/vehicle.sock` (dropping probe credentials to UID `10003` / GID `10006` when run as root so `SO_PEERCRED` policy grants `get_state`).
+  2. `starshipd` is running (not stopped/zombie) **and** its single-threaded Tokio event loop responds within 2 s with a valid `'0'`/`'1'` state byte on `/run/starship/starship-*/cluster-widget-state.sock`.
+- If either daemon crashes, deadlocks, or receives `SIGSTOP` (even though its PID and bound socket still exist), the probe fails immediately; after 3 consecutive failures (15 s), `starship-watchdog` logs a critical fault and exits **without** writing Magic Close (`'V'`), letting the SoC hardware watchdog force a clean hardware reset.
 
 ### Kernel Hardening (`sysctl-cluster.conf` & `kernel/cluster-arm64.cfg`)
 

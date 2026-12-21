@@ -34,6 +34,7 @@ allow-package:qt6-qtdeclarative
 allow-package:qt6-qtwayland
 allow-package:font-dejavu
 allow-package:fontconfig
+allow-package:socat
 
 # --- Allowed Cluster Production Services ---
 allow-service:udev

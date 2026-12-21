@@ -45,7 +45,15 @@ assert_exists() {
 }
 
 WORK_DIR="$(mktemp -d)"
+MOCK_PIDS=()
 cleanup() {
+    local p
+    for p in "${MOCK_PIDS[@]:-}"; do
+        if [ -n "${p}" ]; then
+            kill -CONT "${p}" 2>/dev/null || true
+            kill -KILL "${p}" 2>/dev/null || true
+        fi
+    done
     rm -rf "${WORK_DIR}"
 }
 trap cleanup EXIT INT TERM
@@ -139,6 +147,9 @@ assert_grep '/dev/watchdog' "${WDOG}" "watchdog targets /dev/watchdog"
 assert_grep 'starship-vehicled' "${WDOG}" "watchdog health-checks starship-vehicled"
 assert_grep 'starshipd' "${WDOG}" "watchdog health-checks starshipd"
 assert_grep 'vehicle\.sock' "${WDOG}" "watchdog verifies /run/starship-vehicle/vehicle.sock"
+assert_grep 'get_state' "${WDOG}" "watchdog probes starship-vehicled with bounded get_state IPC"
+assert_grep 'cluster-widget-state\.sock' "${WDOG}" "watchdog probes starshipd via cluster-widget-state.sock"
+assert_grep 'STARSHIP_WATCHDOG_PROBE_TIMEOUT' "${WDOG}" "watchdog enforces bounded probe timeout"
 
 # ---------------------------------------------------------------------------
 # 6. Yocto meta-starship Layer & Recipe Syntax / Invariants
@@ -420,6 +431,226 @@ if command -v veritysetup >/dev/null 2>&1; then
     else
         fail "veritysetup format/verify smoke check failed"
     fi
+fi
+
+# ---------------------------------------------------------------------------
+# 8. Watchdog Health-Check Regression Tests (Live vs SIGSTOP vs Hung Socket)
+# ---------------------------------------------------------------------------
+echo ""
+echo "[Check 8] Testing starship-watchdog check_cluster_health against live, SIGSTOPped, and hung mock sockets..."
+
+WD_TEST_DIR="${WORK_DIR}/wd-test"
+WD_RT_DIR="${WD_TEST_DIR}/run-starship"
+WD_SESSION_DIR="${WD_RT_DIR}/starship-mock01"
+WD_VEH_SOCK="${WD_TEST_DIR}/vehicle.sock"
+WD_STATE_SOCK="${WD_SESSION_DIR}/cluster-widget-state.sock"
+mkdir -p "${WD_SESSION_DIR}"
+
+# Launch mock starship-vehicled speaking real length-prefixed JSON Request::GetState -> Response::State
+python3 - "${WD_VEH_SOCK}" <<'PY' &
+import json, os, socket, struct, sys
+
+sock_path = sys.argv[1]
+if os.path.exists(sock_path):
+    os.unlink(sock_path)
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv.bind(sock_path)
+srv.listen(8)
+
+def recv_exact(conn, n):
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = conn.recv(n - len(buf))
+        if not chunk:
+            return None
+        buf.extend(chunk)
+    return bytes(buf)
+
+resp_payload = json.dumps({
+    "version": 1,
+    "message": {
+        "kind": "state",
+        "state": {
+            "cluster_connected": True,
+            "adapter_connected": True,
+            "source_ready": True,
+            "signals": {},
+        },
+    },
+}).encode("utf-8")
+resp_frame = struct.pack("!I", len(resp_payload)) + resp_payload
+
+while True:
+    conn, _ = srv.accept()
+    try:
+        conn.settimeout(2.0)
+        hdr = recv_exact(conn, 4)
+        if not hdr:
+            continue
+        (length,) = struct.unpack("!I", hdr)
+        body = recv_exact(conn, length)
+        if not body:
+            continue
+        req = json.loads(body.decode("utf-8"))
+        if req.get("version") == 1 and (req.get("message") or {}).get("kind") == "get_state":
+            conn.sendall(resp_frame)
+    except Exception:
+        pass
+    finally:
+        conn.close()
+PY
+MOCK_VEHICLED_PID=$!
+MOCK_PIDS+=("${MOCK_VEHICLED_PID}")
+
+# Launch mock starshipd speaking real cluster-widget-state.sock ('0' byte emitted on accept)
+python3 - "${WD_STATE_SOCK}" <<'PY' &
+import os, socket, sys
+
+sock_path = sys.argv[1]
+if os.path.exists(sock_path):
+    os.unlink(sock_path)
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv.bind(sock_path)
+srv.listen(8)
+
+while True:
+    conn, _ = srv.accept()
+    try:
+        conn.sendall(b"0")
+    except Exception:
+        pass
+    finally:
+        conn.close()
+PY
+MOCK_STARSHIPD_PID=$!
+MOCK_PIDS+=("${MOCK_STARSHIPD_PID}")
+
+# Wait up to 2s for mock UNIX sockets to bind
+for _ in $(seq 1 40); do
+    if [ -S "${WD_VEH_SOCK}" ] && [ -S "${WD_STATE_SOCK}" ]; then
+        break
+    fi
+    sleep 0.05
+done
+
+# Source starship-watchdog functions in a clean scope with short probe timeout
+STARSHIP_WATCHDOG_PROBE_TIMEOUT=1
+STARSHIP_VEHICLE_LOCAL_SOCKET="${WD_VEH_SOCK}"
+STARSHIP_RUNTIME_DIR="${WD_RT_DIR}"
+STARSHIP_CLUSTER_WIDGET_STATE_SOCKET=""
+STARSHIP_VEHICLED_PID="${MOCK_VEHICLED_PID}"
+STARSHIP_DAEMON_PID="${MOCK_STARSHIPD_PID}"
+# shellcheck source=deploy/cluster-hardened/openrc/starship-watchdog
+source "${WDOG}"
+
+# 8a. Healthy live daemons MUST pass
+if check_cluster_health; then
+    pass "check_cluster_health succeeds with live responsive starship-vehicled and starshipd"
+else
+    fail "check_cluster_health failed on healthy mock daemons"
+fi
+
+# 8b. SIGSTOPped starship-vehicled (PID & vehicle.sock STILL exist!) MUST fail both health check & raw IPC probe
+kill -STOP "${MOCK_VEHICLED_PID}"
+sleep 0.05
+if check_cluster_health; then
+    fail "check_cluster_health must fail when starship-vehicled receives SIGSTOP"
+else
+    pass "check_cluster_health detects SIGSTOPped starship-vehicled despite existing PID/socket"
+fi
+if probe_vehicled_ipc; then
+    fail "probe_vehicled_ipc must time out when starship-vehicled is SIGSTOPped"
+else
+    pass "probe_vehicled_ipc fails with bounded timeout on SIGSTOPped starship-vehicled"
+fi
+kill -CONT "${MOCK_VEHICLED_PID}"
+sleep 0.05
+if check_cluster_health; then
+    pass "check_cluster_health recovers after starship-vehicled resumes (SIGCONT)"
+else
+    fail "check_cluster_health did not recover after starship-vehicled resumed"
+fi
+
+# 8c. SIGSTOPped starshipd (PID & cluster-widget-state.sock STILL exist!) MUST fail both health check & raw IPC probe
+kill -STOP "${MOCK_STARSHIPD_PID}"
+sleep 0.05
+if check_cluster_health; then
+    fail "check_cluster_health must fail when starshipd receives SIGSTOP"
+else
+    pass "check_cluster_health detects SIGSTOPped starshipd despite existing PID/socket"
+fi
+if probe_starshipd_ipc; then
+    fail "probe_starshipd_ipc must time out when starshipd is SIGSTOPped"
+else
+    pass "probe_starshipd_ipc fails with bounded timeout on SIGSTOPped starshipd"
+fi
+kill -CONT "${MOCK_STARSHIPD_PID}"
+sleep 0.05
+if check_cluster_health; then
+    pass "check_cluster_health recovers after starshipd resumes (SIGCONT)"
+else
+    fail "check_cluster_health did not recover after starshipd resumed"
+fi
+
+# 8d. Running (non-SIGSTOPped) but deadlocked/hung socket listeners MUST fail within bounded timeout
+WD_HUNG_VEH_SOCK="${WD_TEST_DIR}/hung-vehicle.sock"
+python3 - "${WD_HUNG_VEH_SOCK}" <<'PY' &
+import os, socket, sys, time
+
+sock_path = sys.argv[1]
+if os.path.exists(sock_path):
+    os.unlink(sock_path)
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv.bind(sock_path)
+srv.listen(8)
+# Simulate a deadlocked daemon: running in 'S' state, bound socket exists, never calls accept()/reply.
+time.sleep(60)
+PY
+HUNG_VEH_PID=$!
+MOCK_PIDS+=("${HUNG_VEH_PID}")
+
+WD_HUNG_STATE_DIR="${WD_TEST_DIR}/hung-starship/starship-hung01"
+WD_HUNG_STATE_SOCK="${WD_HUNG_STATE_DIR}/cluster-widget-state.sock"
+mkdir -p "${WD_HUNG_STATE_DIR}"
+python3 - "${WD_HUNG_STATE_SOCK}" <<'PY' &
+import os, socket, sys, time
+
+sock_path = sys.argv[1]
+if os.path.exists(sock_path):
+    os.unlink(sock_path)
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv.bind(sock_path)
+srv.listen(8)
+time.sleep(60)
+PY
+HUNG_STATE_PID=$!
+MOCK_PIDS+=("${HUNG_STATE_PID}")
+
+for _ in $(seq 1 40); do
+    if [ -S "${WD_HUNG_VEH_SOCK}" ] && [ -S "${WD_HUNG_STATE_SOCK}" ]; then
+        break
+    fi
+    sleep 0.05
+done
+
+# Test hung (running, not stopped) starship-vehicled
+STARSHIP_VEHICLED_PID="${HUNG_VEH_PID}"
+STARSHIP_VEHICLE_LOCAL_SOCKET="${WD_HUNG_VEH_SOCK}"
+if check_cluster_health; then
+    fail "check_cluster_health must fail when running starship-vehicled stops answering get_state"
+else
+    pass "check_cluster_health detects hung (running, non-responsive) starship-vehicled via IPC timeout"
+fi
+
+# Restore live vehicled and test hung (running, not stopped) starshipd
+STARSHIP_VEHICLED_PID="${MOCK_VEHICLED_PID}"
+STARSHIP_VEHICLE_LOCAL_SOCKET="${WD_VEH_SOCK}"
+STARSHIP_DAEMON_PID="${HUNG_STATE_PID}"
+STARSHIP_RUNTIME_DIR="${WD_TEST_DIR}/hung-starship"
+if check_cluster_health; then
+    fail "check_cluster_health must fail when running starshipd stops answering cluster-widget-state.sock"
+else
+    pass "check_cluster_health detects hung (running, non-responsive) starshipd via IPC timeout"
 fi
 
 echo ""

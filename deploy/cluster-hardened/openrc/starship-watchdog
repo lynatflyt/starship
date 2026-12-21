@@ -2,10 +2,19 @@
 # Starship Automotive Cluster Hardware Watchdog & Health Supervisor
 #
 # Opens the SoC hardware watchdog (/dev/watchdog) and pets it ONLY while both
-# starship-vehicled (plus its IPC socket) and starshipd are healthy. If either
-# critical cluster service hangs or fails repeatedly, this service stops petting
-# the watchdog (without writing Magic Close 'V') so the hardware timer forces a
-# deterministic SoC reset.
+# starship-vehicled and starshipd pass:
+#   1. Process liveness + /proc/<pid>/stat state check (rejects SIGSTOP 'T'/'t',
+#      zombie 'Z', and dead 'X' states immediately).
+#   2. Bounded application-level IPC request/response probe over vehicle.sock
+#      (length-prefixed JSON Request::GetState -> Response::State/Heartbeat/Denied).
+#   3. Bounded application-level IPC liveness probe over starshipd's
+#      cluster-widget-state.sock (expects immediate '0'/'1' state byte from
+#      starshipd's single-threaded Tokio event loop).
+#
+# If either daemon crashes, hangs, deadlocks, or receives SIGSTOP, the probe
+# fails within STARSHIP_WATCHDOG_PROBE_TIMEOUT seconds and after
+# STARSHIP_WATCHDOG_HEALTH_FAIL_MAX consecutive failures this service exits
+# WITHOUT writing Magic Close ('V') so the hardware watchdog forces a reset.
 
 name="starship-watchdog"
 description="Starship Hardware Watchdog and Cluster Health Monitor"
@@ -13,11 +22,19 @@ description="Starship Hardware Watchdog and Cluster Health Monitor"
 STARSHIP_WATCHDOG_DEV="${STARSHIP_WATCHDOG_DEV:-/dev/watchdog}"
 STARSHIP_WATCHDOG_TIMEOUT="${STARSHIP_WATCHDOG_TIMEOUT:-15}"
 STARSHIP_WATCHDOG_INTERVAL="${STARSHIP_WATCHDOG_INTERVAL:-5}"
+STARSHIP_WATCHDOG_PROBE_TIMEOUT="${STARSHIP_WATCHDOG_PROBE_TIMEOUT:-2}"
 STARSHIP_WATCHDOG_HEALTH_FAIL_MAX="${STARSHIP_WATCHDOG_HEALTH_FAIL_MAX:-3}"
 STARSHIP_WATCHDOG_MAGIC_CLOSE="${STARSHIP_WATCHDOG_MAGIC_CLOSE:-yes}"
 STARSHIP_VEHICLE_LOCAL_SOCKET="${STARSHIP_VEHICLE_LOCAL_SOCKET:-/run/starship-vehicle/vehicle.sock}"
+STARSHIP_VEHICLE_PROBE_UID="${STARSHIP_VEHICLE_PROBE_UID:-10003}"
+STARSHIP_VEHICLE_PROBE_GID="${STARSHIP_VEHICLE_PROBE_GID:-10006}"
 STARSHIP_RUNTIME_DIR="${STARSHIP_RUNTIME_DIR:-/run/starship}"
-STARSHIP_WATCHDOG_PIDFILE="/run/starship-watchdog.pid"
+STARSHIP_CLUSTER_WIDGET_STATE_SOCKET="${STARSHIP_CLUSTER_WIDGET_STATE_SOCKET:-}"
+STARSHIP_VEHICLED_PROC="${STARSHIP_VEHICLED_PROC:-starship-vehicled}"
+STARSHIP_DAEMON_PROC="${STARSHIP_DAEMON_PROC:-starshipd}"
+STARSHIP_VEHICLED_PID="${STARSHIP_VEHICLED_PID:-}"
+STARSHIP_DAEMON_PID="${STARSHIP_DAEMON_PID:-}"
+STARSHIP_WATCHDOG_PIDFILE="${STARSHIP_WATCHDOG_PIDFILE:-/run/starship-watchdog.pid}"
 
 depend() {
     need localmount
@@ -32,36 +49,215 @@ _watchdog_log() {
     fi
 }
 
-_service_process_alive() {
-    local proc_name="$1"
-    local svc_name="$2"
+_resolve_pids() {
+    local explicit_pid="$1"
+    local proc_name="$2"
+    if [ -n "${explicit_pid}" ]; then
+        printf '%s\n' "${explicit_pid}"
+        return 0
+    fi
     if command -v pgrep >/dev/null 2>&1; then
-        pgrep -x "${proc_name}" >/dev/null 2>&1 && return 0
+        pgrep -x "${proc_name}" 2>/dev/null && return 0
     fi
     if command -v pidof >/dev/null 2>&1; then
-        pidof "${proc_name}" >/dev/null 2>&1 && return 0
-    fi
-    if command -v rc-service >/dev/null 2>&1; then
-        rc-service "${svc_name}" status >/dev/null 2>&1 && return 0
+        pidof "${proc_name}" 2>/dev/null | tr ' ' '\n' && return 0
     fi
     return 1
 }
 
+# Verify at least one matching PID exists and is NOT stopped (T/t), zombie (Z), or dead (X/x).
+_proc_is_running() {
+    local explicit_pid="$1"
+    local proc_name="$2"
+    local pids pid stat_line rest state found_running=0
+
+    pids="$(_resolve_pids "${explicit_pid}" "${proc_name}" || true)"
+    [ -n "${pids}" ] || return 1
+
+    for pid in ${pids}; do
+        kill -0 "${pid}" 2>/dev/null || continue
+        if [ -r "/proc/${pid}/stat" ]; then
+            stat_line="$(cat "/proc/${pid}/stat" 2>/dev/null || true)"
+            # Process state is the first field after the last ')' (handles spaces in comm).
+            rest="${stat_line##*) }"
+            state="${rest%% *}"
+            case "${state}" in
+                T|t|Z|X|x|"")
+                    continue
+                    ;;
+            esac
+        fi
+        found_running=1
+        break
+    done
+
+    [ "${found_running}" -eq 1 ]
+}
+
+_find_starshipd_socket() {
+    if [ -n "${STARSHIP_CLUSTER_WIDGET_STATE_SOCKET}" ]; then
+        printf '%s\n' "${STARSHIP_CLUSTER_WIDGET_STATE_SOCKET}"
+        return 0
+    fi
+
+    local best="" candidate=""
+    for candidate in \
+        "${STARSHIP_RUNTIME_DIR}"/starship-*/cluster-widget-state.sock \
+        "${STARSHIP_RUNTIME_DIR}/cluster-widget-state.sock"; do
+        if [ -S "${candidate}" ]; then
+            if [ -z "${best}" ] || [ "${candidate}" -nt "${best}" ]; then
+                best="${candidate}"
+            fi
+        fi
+    done
+
+    [ -n "${best}" ] || return 1
+    printf '%s\n' "${best}"
+}
+
+# Bounded application-level request/response probe against starship-vehicled.
+# Sends length-prefixed JSON Request::GetState and requires a valid v1 Response
+# frame within STARSHIP_WATCHDOG_PROBE_TIMEOUT seconds.
+probe_vehicled_ipc() {
+    local sock="${STARSHIP_VEHICLE_LOCAL_SOCKET}"
+    local timeout_s="${STARSHIP_WATCHDOG_PROBE_TIMEOUT}"
+    local probe_uid="${STARSHIP_VEHICLE_PROBE_UID}"
+    local probe_gid="${STARSHIP_VEHICLE_PROBE_GID}"
+
+    [ -S "${sock}" ] || return 1
+
+    if command -v python3 >/dev/null 2>&1; then
+        timeout "$((timeout_s + 1))" python3 - "${sock}" "${timeout_s}" "${probe_uid}" "${probe_gid}" <<'PY' >/dev/null 2>&1
+import json, os, socket, struct, sys
+
+sock_path = sys.argv[1]
+timeout_s = float(sys.argv[2])
+probe_uid = sys.argv[3]
+probe_gid = sys.argv[4]
+
+# When running as root (production OpenRC), drop to starship-cluster-ui (10003:10006)
+# so starship-vehicled's SO_PEERCRED policy grants Request::GetState.
+if os.geteuid() == 0 and probe_uid.isdigit() and probe_gid.isdigit():
+    os.setgid(int(probe_gid))
+    os.setuid(int(probe_uid))
+
+payload = b'{"version":1,"message":{"kind":"get_state"}}'
+frame = struct.pack("!I", len(payload)) + payload
+
+def recv_exact(conn, n):
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = conn.recv(n - len(buf))
+        if not chunk:
+            raise EOFError("unexpected EOF from starship-vehicled")
+        buf.extend(chunk)
+    return bytes(buf)
+
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.settimeout(timeout_s)
+try:
+    s.connect(sock_path)
+    s.sendall(frame)
+    header = recv_exact(s, 4)
+    (length,) = struct.unpack("!I", header)
+    if length < 1 or length > 65536:
+        raise ValueError(f"invalid response length: {length}")
+    body = recv_exact(s, length)
+    msg = json.loads(body.decode("utf-8"))
+    if msg.get("version") != 1:
+        raise ValueError("unexpected vehicle protocol version")
+    kind = (msg.get("message") or {}).get("kind")
+    if kind not in ("state", "heartbeat", "denied"):
+        raise ValueError(f"unexpected vehicle response kind: {kind!r}")
+finally:
+    s.close()
+PY
+        return $?
+    fi
+
+    if command -v socat >/dev/null 2>&1; then
+        local req_cmd='printf "\000\000\000\054{\"version\":1,\"message\":{\"kind\":\"get_state\"}}"'
+        local resp=""
+        if [ "$(id -u)" -eq 0 ] && command -v setpriv >/dev/null 2>&1; then
+            resp="$(timeout "${timeout_s}" setpriv --reuid="${probe_uid}" --regid="${probe_gid}" --clear-groups \
+                sh -c "${req_cmd} | socat -T ${timeout_s} - UNIX-CONNECT:\"\$1\"" _ "${sock}" 2>/dev/null | tr -d '\0' || true)"
+        else
+            resp="$(timeout "${timeout_s}" sh -c "${req_cmd} | socat -T ${timeout_s} - UNIX-CONNECT:\"\$1\"" _ "${sock}" 2>/dev/null | tr -d '\0' || true)"
+        fi
+        case "${resp}" in
+            *'"version":1'*'"kind":"state"'*|*'"version":1'*'"kind":"heartbeat"'*|*'"version":1'*'"kind":"denied"'*)
+                return 0
+                ;;
+            *)
+                return 1
+                ;;
+        esac
+    fi
+
+    _watchdog_log err "cannot probe ${sock}: neither python3 nor socat is installed"
+    return 1
+}
+
+# Bounded application-level IPC liveness probe against starshipd.
+# Connects to cluster-widget-state.sock and reads the immediate 1-byte widget
+# state ('0' or '1') emitted by starshipd's Tokio runtime on accept.
+probe_starshipd_ipc() {
+    local timeout_s="${STARSHIP_WATCHDOG_PROBE_TIMEOUT}"
+    local sock=""
+
+    sock="$(_find_starshipd_socket || true)"
+    [ -n "${sock}" ] && [ -S "${sock}" ] || return 1
+
+    if command -v python3 >/dev/null 2>&1; then
+        timeout "$((timeout_s + 1))" python3 - "${sock}" "${timeout_s}" <<'PY' >/dev/null 2>&1
+import socket, sys
+
+sock_path = sys.argv[1]
+timeout_s = float(sys.argv[2])
+
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.settimeout(timeout_s)
+try:
+    s.connect(sock_path)
+    byte = s.recv(1)
+    if byte not in (b"0", b"1"):
+        raise ValueError(f"unexpected starshipd state byte: {byte!r}")
+finally:
+    s.close()
+PY
+        return $?
+    fi
+
+    if command -v socat >/dev/null 2>&1; then
+        local byte=""
+        byte="$(timeout "${timeout_s}" socat -T "${timeout_s}" -u "UNIX-CONNECT:${sock}" - </dev/null 2>/dev/null | dd bs=1 count=1 2>/dev/null || true)"
+        [ "${byte}" = "0" ] || [ "${byte}" = "1" ]
+        return $?
+    fi
+
+    _watchdog_log err "cannot probe ${sock}: neither python3 nor socat is installed"
+    return 1
+}
+
 check_cluster_health() {
-    if ! _service_process_alive "starship-vehicled" "starship-vehicled"; then
-        _watchdog_log err "health check failed: starship-vehicled is not running"
+    if ! _proc_is_running "${STARSHIP_VEHICLED_PID}" "${STARSHIP_VEHICLED_PROC}"; then
+        _watchdog_log err "health check failed: ${STARSHIP_VEHICLED_PROC} is not running or is stopped"
         return 1
     fi
-    if [ ! -S "${STARSHIP_VEHICLE_LOCAL_SOCKET}" ]; then
-        _watchdog_log err "health check failed: missing vehicle socket ${STARSHIP_VEHICLE_LOCAL_SOCKET}"
+    if ! probe_vehicled_ipc; then
+        _watchdog_log err "health check failed: ${STARSHIP_VEHICLED_PROC} IPC probe timed out or returned invalid response on ${STARSHIP_VEHICLE_LOCAL_SOCKET}"
         return 1
     fi
-    if ! _service_process_alive "starshipd" "starshipd"; then
-        _watchdog_log err "health check failed: starshipd is not running"
+    if ! _proc_is_running "${STARSHIP_DAEMON_PID}" "${STARSHIP_DAEMON_PROC}"; then
+        _watchdog_log err "health check failed: ${STARSHIP_DAEMON_PROC} is not running or is stopped"
         return 1
     fi
     if [ ! -d "${STARSHIP_RUNTIME_DIR}" ]; then
         _watchdog_log err "health check failed: missing runtime dir ${STARSHIP_RUNTIME_DIR}"
+        return 1
+    fi
+    if ! probe_starshipd_ipc; then
+        _watchdog_log err "health check failed: ${STARSHIP_DAEMON_PROC} IPC probe timed out or returned invalid response"
         return 1
     fi
     return 0
@@ -84,7 +280,7 @@ _watchdog_loop() {
         exit 1
     fi
 
-    _watchdog_log notice "armed ${STARSHIP_WATCHDOG_DEV} (timeout=${STARSHIP_WATCHDOG_TIMEOUT}s interval=${STARSHIP_WATCHDOG_INTERVAL}s)"
+    _watchdog_log notice "armed ${STARSHIP_WATCHDOG_DEV} (timeout=${STARSHIP_WATCHDOG_TIMEOUT}s interval=${STARSHIP_WATCHDOG_INTERVAL}s probe_timeout=${STARSHIP_WATCHDOG_PROBE_TIMEOUT}s)"
 
     while [ "${stop_requested}" -eq 0 ]; do
         if check_cluster_health; then

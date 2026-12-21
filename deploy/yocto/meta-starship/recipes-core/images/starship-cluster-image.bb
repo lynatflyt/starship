@@ -44,6 +44,7 @@ IMAGE_INSTALL = " \
     fontconfig \
     ttf-dejavu-sans \
     watchdog \
+    socat \
     iproute2 \
     ${CORE_IMAGE_EXTRA_INSTALL} \
 "
