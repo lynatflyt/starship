@@ -586,6 +586,7 @@ mod tests {
                 write_mode: WriteMode::ListenOnly,
             }),
             signals: initial_signals,
+            properties: BTreeMap::new(),
         };
         let (cluster_tx, cluster_rx) = watch::channel(cluster_state);
         let (cluster_queue, mut cluster_cmds) = outbound::channel();

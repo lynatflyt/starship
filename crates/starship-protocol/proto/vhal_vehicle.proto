@@ -1,0 +1,117 @@
+// Starship VHAL Bridge Protocol (modeled on AOSP hardware/interfaces/automotive/vehicle VehicleServer.proto).
+//
+// Defines the Property + Area + Access + ChangeMode contract used between external
+// VHAL adapters / gRPC bridges and `starship-vehicled`'s `VhalSource`.
+syntax = "proto3";
+
+package starship.vhal.v1;
+
+enum VehicleArea {
+  VEHICLE_AREA_UNSPECIFIED = 0;
+  VEHICLE_AREA_GLOBAL = 0x01000000;
+  VEHICLE_AREA_WINDOW = 0x03000000;
+  VEHICLE_AREA_MIRROR = 0x04000000;
+  VEHICLE_AREA_SEAT = 0x05000000;
+  VEHICLE_AREA_DOOR = 0x06000000;
+  VEHICLE_AREA_WHEEL = 0x07000000;
+  VEHICLE_AREA_HVAC = 0x08000000;
+}
+
+enum VehiclePropertyAccess {
+  VEHICLE_PROPERTY_ACCESS_NONE = 0;
+  VEHICLE_PROPERTY_ACCESS_READ = 1;
+  VEHICLE_PROPERTY_ACCESS_WRITE = 2;
+  VEHICLE_PROPERTY_ACCESS_READ_WRITE = 3;
+}
+
+enum VehiclePropertyChangeMode {
+  VEHICLE_PROPERTY_CHANGE_MODE_STATIC = 0;
+  VEHICLE_PROPERTY_CHANGE_MODE_ON_CHANGE = 1;
+  VEHICLE_PROPERTY_CHANGE_MODE_CONTINUOUS = 2;
+}
+
+enum VehiclePropertyStatus {
+  VEHICLE_PROPERTY_STATUS_AVAILABLE = 0;
+  VEHICLE_PROPERTY_STATUS_UNAVAILABLE = 1;
+  VEHICLE_PROPERTY_STATUS_ERROR = 2;
+}
+
+enum StatusCode {
+  STATUS_CODE_OK = 0;
+  STATUS_CODE_TRY_AGAIN = 1;
+  STATUS_CODE_INVALID_ARG = 2;
+  STATUS_CODE_NOT_AVAILABLE = 3;
+  STATUS_CODE_ACCESS_DENIED = 4;
+  STATUS_CODE_INTERNAL_ERROR = 5;
+}
+
+message VehiclePropConfig {
+  // Standard AOSP VehicleProperty numeric ID (e.g. 0x11600207 = PERF_VEHICLE_SPEED).
+  uint32 prop = 1;
+  VehiclePropertyAccess access = 2;
+  VehiclePropertyChangeMode change_mode = 3;
+  repeated uint32 area_ids = 4;
+  // Optional unit hint (e.g. "km/h", "m/s", "rpm", "kPa", "°C", "%").
+  string unit = 5;
+  // Optional freshness timeout for continuous properties (in milliseconds).
+  uint32 stale_after_ms = 6;
+}
+
+message VehiclePropValue {
+  uint32 prop = 1;
+  uint32 area_id = 2;
+  int64 timestamp_ns = 3;
+  VehiclePropertyStatus status = 4;
+  repeated int32 int32_values = 5;
+  repeated int64 int64_values = 6;
+  repeated float float_values = 7;
+  string string_value = 8;
+  bytes bytes_value = 9;
+}
+
+message AdapterIdentity {
+  string name = 1;
+  string profile = 2;
+  string firmware_version = 3;
+  bool write_enabled = 4;
+}
+
+message GetAllPropertyConfigsRequest {}
+
+message GetAllPropertyConfigsResponse {
+  AdapterIdentity adapter = 1;
+  repeated VehiclePropConfig configs = 2;
+}
+
+message SubscribeRequest {
+  // Empty means subscribe to all advertised properties.
+  repeated uint32 prop_ids = 1;
+}
+
+message VehicleHalEvent {
+  oneof event {
+    bool source_ready = 1;
+    VehiclePropValueList property_values = 2;
+    bool heartbeat = 3;
+  }
+}
+
+message VehiclePropValueList {
+  repeated VehiclePropValue values = 1;
+}
+
+message SetValueRequest {
+  uint64 request_id = 1;
+  VehiclePropValue value = 2;
+}
+
+message SetValueResponse {
+  uint64 request_id = 1;
+  StatusCode status = 2;
+}
+
+service VehicleHal {
+  rpc GetAllPropertyConfigs(GetAllPropertyConfigsRequest) returns (GetAllPropertyConfigsResponse);
+  rpc Subscribe(SubscribeRequest) returns (stream VehicleHalEvent);
+  rpc SetValue(SetValueRequest) returns (SetValueResponse);
+}

@@ -75,16 +75,34 @@ Set `protocol_version` to the exact string `"1.0"`. The manifest also requires `
 
 The Rust receiver in [`protostar.rs`](../crates/starship-protocol/src/protostar.rs) checks the frame and CRC, then decodes each value from the manifest's encoding using explicit little-endian reads. `vehicled` validates the message in its session before updating the cluster snapshot.
 
-### Canonical vehicle signals
+### Canonical vehicle signals and VHAL property/area taxonomy
 
-Use these names when translating vehicle-specific CAN readings into ProtoStar. The Rust catalog groups readings by subsystem. The published names identify the quantities subscribers see. Each vehicle profile assigns its own stable numeric IDs and chooses a compatible wire encoding.
+Starship adopts an Android VHAL-inspired **Property + Area + Access + ChangeMode** data model in pure `#![no_std]` Rust ([`protostar-types::vhal`](../crates/protostar-types/src/vhal.rs)) with zero Binder/AIDL coupling, while preserving 100% wire backward compatibility with ProtoStar 1.0 dot names.
 
-| Category | Name | Canonical value | Manifest requirements |
-| --- | --- | --- | --- |
-| Chassis | `vehicle.speed` | Nonnegative speed in km/h | `number` or `integer`, unit `km/h`, freshness interval |
-| Engine | `engine.rpm` | Nonnegative whole revolutions per minute | `integer`, unit `rpm`, freshness interval |
-| Security | `doors.driver.ajar` | Boolean, true when the driver's door is ajar | `boolean`, no unit |
-| Security | `doors.driver.locked` | Boolean, true when the driver's door is locked | `boolean`, no unit |
+Every canonical reading is addressed by a `PropertyKey { property: VehicleProperty, area_id: u32 }` paired with static `PropertySpec` metadata (`area_type`, `access`, `change_mode`, `unit`, `requires_freshness`) and standard AOSP numeric property IDs and area bitmasks (`VehicleAreaDoor`, `VehicleAreaSeat`, `VehicleAreaWindow`, `VehicleAreaWheel`, `VehicleAreaMirror`).
+
+| Property (`VehicleProperty`) | AOSP ID | Canonical name | Legacy v1 alias | Area type | Value / Unit | Access | Change mode |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `PerfVehicleSpeed` | `0x11600207` | `vehicle.speed` | `vehicle.speed` | `global` (`0`) | Nonnegative number (`km/h`), freshness required | `read` | `continuous` |
+| `EngineRpm` | `0x11600305` | `engine.rpm` | `engine.rpm` | `global` (`0`) | Nonnegative integer (`rpm`), freshness required | `read` | `continuous` |
+| `DoorPos` | `0x16400B00` | `doors.ajar@<area>` | `doors.driver.ajar` (`row1_left`) | `door` (`0x1`, `0x4`, `0x10`, `0x40`, `0x10000000` hood, `0x20000000` rear) | Boolean (`true` = ajar), no unit | `read` | `on_change` |
+| `DoorLock` | `0x16200B02` | `doors.locked@<area>` | `doors.driver.locked` (`row1_left`) | `door` | Boolean (`true` = locked), no unit | `read_write` | `on_change` |
+| `GearSelection` | `0x11400400` | `transmission.gear` | — | `global` | Integer (`VehicleGear` bitmask: Park `0x4`, Reverse `0x2`, Neutral `0x1`, Drive `0x8`, ...) | `read` | `on_change` |
+| `FuelLevel` | `0x11600307` | `fuel.level` | — | `global` | Number `0..=100` (`%`), freshness required | `read` | `continuous` |
+| `EvBatteryLevel` | `0x11600309` | `ev.battery_level` | — | `global` | Number `0..=100` (`%`), freshness required | `read` | `continuous` |
+| `HvacTemperatureSet` | `0x15600503` | `hvac.temperature_set@<area>` | — | `hvac` (`Seat` bitmasks e.g. `row1_left`, `row1_right`) | Number (`°C` or `C`) | `read_write` | `on_change` |
+| `TurnSignalState` | `0x11400408` | `lights.turn_signal` | — | `global` | Integer (`0` none, `1` right, `2` left, `3` both) | `read` | `on_change` |
+| `HazardLightsState` | `0x11400E03` | `lights.hazard` | — | `global` | Boolean, no unit | `read` | `on_change` |
+| `TirePressure` | `0x17600309` | `tires.pressure@<area>` | — | `wheel` (`front_left` `0x1`, `front_right` `0x2`, `rear_left` `0x4`, `rear_right` `0x8`) | Nonnegative number (`kPa`), freshness required | `read` | `continuous` |
+| `HeadlightsState` | `0x11400E00` | `lights.headlights` | — | `global` | Integer (`0` off, `1` on, `2` DRL) | `read` | `on_change` |
+
+Bidirectional mapping ensures existing ProtoStar 1.0 firmware and UIs require zero changes:
+
+- `doors.driver.ajar` ↔ `(VehicleProperty::DoorPos, area::DOOR_ROW_1_LEFT)` (`doors.ajar@row1_left`)
+- `doors.driver.locked` ↔ `(VehicleProperty::DoorLock, area::DOOR_ROW_1_LEFT)` (`doors.locked@row1_left`)
+- Zoned readings use `<property>@<area>` syntax (e.g. `doors.ajar@row1_right`, `tires.pressure@front_left`, `hvac.temperature_set@row1_left`, or hex bitmasks like `doors.locked@0x5`).
+- Local IPC `vehicle_ipc::State` preserves the flat `signals` map (using v1 legacy names where applicable) and also populates a structured `properties` map containing `property_id`, `property`, `area_type`, `area_id`, `access`, `change_mode`, `unit`, and `reading`.
+- `starship-vehicled` policy grants (`policy.rs`) accept both legacy names (`"doors.driver.ajar"`), exact area grants (`"doors.ajar@row1_left"`), and property-wide grants matching all areas (`"doors.ajar"`, `"tires.pressure"`).
 
 Starship checks both the manifest declaration and the decoded reading against the [shared signal catalog](../crates/starship-protocol/src/vehicle_signals.rs) before publishing it to subscribers. A declaration with incompatible semantics is omitted from the vehicle state view. An invalid reading for a compatible declaration is shown as unavailable. Freshness is tracked from valid observations only.
 
@@ -152,6 +170,13 @@ The bench (`crates/protostar-bench`) and headless simulator (`scripts/protostar-
 The interactive Qt 6 bench is [`protostar-bench`](../crates/protostar-bench/src/main.rs), and the headless/scripted simulator is [the host simulator](../scripts/protostar-sim.py). Its control socket stays on the host. Its `set` commands change simulated inputs and are separate from the ProtoStar wire protocol.
 
 After building the workspace binaries with `cargo build --locked --workspace`, run `./scripts/test-protostar.sh` on Linux with Python 3, Weston, and the headless GL backend and kiosk shell. For the container test path, see [Attach the host-side ProtoStar simulator](../README.md#attach-the-host-side-protostar-simulator).
+
+## Pluggable `VehicleSource` backends in `starship-vehicled`
+
+`starship-vehicled` decouples transport ingestion from state tracking, freshness expiration, and policy projection via the [`VehicleSource`](../crates/starship-vehicled/src/source.rs) trait. Each backend emits normalized `SourceEvent`s (`Connected`, `SourceStatus`, `Observation`, `ClearObservation`, `Disconnected`) into the shared cluster state tracker:
+
+- **`ProtoStarSource`** (`STARSHIP_VEHICLE_SOURCE=protostar`, default): reads COBS + CRC-16 frames from `STARSHIP_PROTOSTAR_DEVICE` (raw 115200 8N1 serial/PTY), enforces sequence continuity and `HELLO` resync recovery, and supports both ProtoStar 1.0 legacy signal names and zoned VHAL property names.
+- **`VhalSource`** (`STARSHIP_VEHICLE_SOURCE=vhal`): connects to `STARSHIP_VHAL_ENDPOINT` (Unix socket path or `tcp://<addr>:<port>`) speaking the length-prefixed AOSP VHAL bridge wire protocol ([`vhal_wire.rs`](../crates/starship-protocol/src/vhal_wire.rs), modeled on [`proto/vhal_vehicle.proto`](../crates/starship-protocol/proto/vhal_vehicle.proto)). It ingests AOSP `VehiclePropConfig` and `VehiclePropValue` events (including automatic `m/s` → `km/h` conversion for `PERF_VEHICLE_SPEED` when advertised in `m/s`), preserves `SOURCE_STATUS` continuity and `stale_after_ms` freshness tracking, and dispatches writable property commands such as `HVAC_TEMPERATURE_SET` when `write_mode` is `enabled`.
 
 ## What Starship does with the data
 
