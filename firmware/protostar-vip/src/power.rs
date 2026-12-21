@@ -237,10 +237,10 @@ impl PowerSupervisor {
                     self.last_heartbeat_ms = Some(now_ms);
                     self.recovery_attempts = 0;
                 }
-                if inputs.battery_mv <= self.config.cranking_voltage_mv {
-                    self.transition(PowerState::CrankingRideThrough, now_ms);
-                } else if !key_active {
+                if !key_active {
                     self.transition(PowerState::KeyOffHoldUp, now_ms);
+                } else if inputs.battery_mv <= self.config.cranking_voltage_mv {
+                    self.transition(PowerState::CrankingRideThrough, now_ms);
                 } else if self.watchdog_expired(now_ms)
                     && self.recovery_attempts < self.config.max_recovery_attempts
                 {
@@ -253,7 +253,9 @@ impl PowerSupervisor {
                 if inputs.linux_heartbeat {
                     self.last_heartbeat_ms = Some(now_ms);
                 }
-                if inputs.battery_mv >= self.config.cranking_recovery_mv
+                if !key_active {
+                    self.transition(PowerState::KeyOffHoldUp, now_ms);
+                } else if inputs.battery_mv >= self.config.cranking_recovery_mv
                     || now_ms.saturating_sub(self.state_entered_at_ms)
                         >= u64::from(self.config.cranking_max_ride_through_ms)
                 {

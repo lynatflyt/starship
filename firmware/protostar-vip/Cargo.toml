@@ -14,3 +14,7 @@ std = ["protostar-types/std"]
 
 [dependencies]
 protostar-types = { path = "../../crates/protostar-types", default-features = false }
+
+[dev-dependencies]
+serde_json = "1.0"
+starship-protocol = { path = "../../crates/starship-protocol" }

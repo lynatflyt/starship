@@ -6,8 +6,8 @@
 
 use protostar_types::{
     area, AdapterInfo, AdapterSession, DriverDoorAjar, DriverDoorLocked, Encoding, EngineRpm,
-    Error, ManifestDef, ObservationValue, PropertyKey, SignalBinding, SignalDef, SourceStatus,
-    VehicleGear, VehicleProperty, VehicleSpeed, WriteMode, MAX_PACKET,
+    Error, ManifestDef, ObservationValue, PropertyKey, SignalBinding, SignalDef, SignalKind,
+    SourceStatus, VehicleGear, VehicleProperty, VehicleSpeed, WriteMode, MAX_PACKET,
 };
 
 /// Example DBC CAN IDs for the `vip.dbc.v1` vehicle profile.
@@ -123,11 +123,92 @@ pub mod vip_profile {
     pub const WIRE_ID_DOOR_LOCK_REAR_LEFT: u16 = 12;
     pub const WIRE_ID_DOOR_LOCK_REAR_RIGHT: u16 = 13;
 
-    pub const SIGNALS: [SignalDef; 4] = [
+    pub const SIGNALS: [SignalDef; 13] = [
         SPEED.as_manifest_entry(),
         DRIVER_DOOR_AJAR.as_manifest_entry(),
         RPM.as_manifest_entry(),
         DRIVER_DOOR_LOCKED.as_manifest_entry(),
+        SignalDef {
+            name: "transmission.gear",
+            id: WIRE_ID_GEAR_SELECTION,
+            kind: SignalKind::Integer,
+            encoding: Encoding::I32,
+            scale: None,
+            unit: None,
+            stale_after_ms: None,
+        },
+        SignalDef {
+            name: "doors.ajar@row1_right",
+            id: WIRE_ID_DOOR_AJAR_PASSENGER,
+            kind: SignalKind::Boolean,
+            encoding: Encoding::Bool,
+            scale: None,
+            unit: None,
+            stale_after_ms: None,
+        },
+        SignalDef {
+            name: "doors.ajar@row2_left",
+            id: WIRE_ID_DOOR_AJAR_REAR_LEFT,
+            kind: SignalKind::Boolean,
+            encoding: Encoding::Bool,
+            scale: None,
+            unit: None,
+            stale_after_ms: None,
+        },
+        SignalDef {
+            name: "doors.ajar@row2_right",
+            id: WIRE_ID_DOOR_AJAR_REAR_RIGHT,
+            kind: SignalKind::Boolean,
+            encoding: Encoding::Bool,
+            scale: None,
+            unit: None,
+            stale_after_ms: None,
+        },
+        SignalDef {
+            name: "doors.ajar@hood",
+            id: WIRE_ID_DOOR_AJAR_HOOD,
+            kind: SignalKind::Boolean,
+            encoding: Encoding::Bool,
+            scale: None,
+            unit: None,
+            stale_after_ms: None,
+        },
+        SignalDef {
+            name: "doors.ajar@rear",
+            id: WIRE_ID_DOOR_AJAR_TRUNK,
+            kind: SignalKind::Boolean,
+            encoding: Encoding::Bool,
+            scale: None,
+            unit: None,
+            stale_after_ms: None,
+        },
+        SignalDef {
+            name: "doors.locked@row1_right",
+            id: WIRE_ID_DOOR_LOCK_PASSENGER,
+            kind: SignalKind::Boolean,
+            encoding: Encoding::Bool,
+            scale: None,
+            unit: None,
+            stale_after_ms: None,
+        },
+        SignalDef {
+            name: "doors.locked@row2_left",
+            id: WIRE_ID_DOOR_LOCK_REAR_LEFT,
+            kind: SignalKind::Boolean,
+            encoding: Encoding::Bool,
+            scale: None,
+            unit: None,
+            stale_after_ms: None,
+        },
+        SignalDef {
+            name: "doors.locked@row2_right",
+            id: WIRE_ID_DOOR_LOCK_REAR_RIGHT,
+            kind: SignalKind::Boolean,
+            encoding: Encoding::Bool,
+            scale: None,
+            unit: None,
+            stale_after_ms: None,
+        },
     ];
 
     pub const MANIFEST: ManifestDef<'static> = ManifestDef {

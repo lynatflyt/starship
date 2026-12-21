@@ -367,3 +367,172 @@ fn safety_gate_enforces_listen_only_bounds_and_driver_override_latch() {
         Ok(valid_cmd)
     );
 }
+
+#[test]
+fn manifest_declares_all_emitted_ids_1_through_13_and_matches_starship_protocol() {
+    use std::collections::BTreeMap;
+
+    let mut vip = VipController::default();
+    let mut handshake_buf = [0u8; MAX_PACKET * 2];
+    let handshake_len = vip
+        .on_uart_rx(HELLO, &mut handshake_buf)
+        .unwrap()
+        .expect("HELLO should trigger MANIFEST + SOURCE_STATUS");
+
+    let mut scratch = [0u8; MAX_PAYLOAD + 5];
+    let mut packets = handshake_buf[..handshake_len]
+        .split(|&b| b == FRAME_DELIMITER)
+        .filter(|s| !s.is_empty());
+
+    let manifest_frame = decode_frame(packets.next().unwrap(), &mut scratch).unwrap();
+    assert_eq!(manifest_frame.kind, KIND_MANIFEST);
+
+    let manifest: starship_protocol::protostar::Manifest =
+        serde_json::from_slice(manifest_frame.payload).expect("valid ProtoStar manifest JSON");
+
+    let mut by_id = BTreeMap::new();
+    for (name, sig) in &manifest.signals {
+        assert!(sig.valid_definition(), "invalid definition for {name}");
+        let key = starship_protocol::vehicle_signals::PropertyKey::parse_signal_name(name)
+            .unwrap_or_else(|| panic!("unrecognized signal name {name}"));
+        assert!(
+            starship_protocol::vehicle_signals::accepts_property_definition(key, sig),
+            "signal {name} rejected by accepts_property_definition"
+        );
+        assert!(
+            by_id.insert(sig.id, (name.as_str(), sig)).is_none(),
+            "duplicate signal ID {}",
+            sig.id
+        );
+    }
+
+    for expected_id in 1u16..=13 {
+        assert!(
+            by_id.contains_key(&expected_id),
+            "manifest missing wire ID {expected_id}"
+        );
+    }
+
+    // Emit both powertrain (IDs 1, 3, 5) and body/doors (IDs 2, 4, 6..=13) frames.
+    let pt_frame = CanFrame::standard(CAN_ID_POWERTRAIN as u16, [0x64, 0x00, 0xB8, 0x0B, 3, 0, 0, 0]);
+    let body_frame = CanFrame::standard(
+        CAN_ID_BODY_DOORS as u16,
+        [0b0011_1111, 0b0000_1111, 0, 0, 0, 0, 0, 0],
+    );
+
+    let mut obs_buf = [0u8; MAX_PACKET * 16];
+    let (_, pt_len) = vip.on_can_frame(&pt_frame, &mut obs_buf).unwrap();
+    let (_, body_len) = vip.on_can_frame(&body_frame, &mut obs_buf[pt_len..]).unwrap();
+    let total_len = pt_len + body_len;
+
+    let mut seen_ids = Vec::new();
+    for pkt in obs_buf[..total_len]
+        .split(|&b| b == FRAME_DELIMITER)
+        .filter(|s| !s.is_empty())
+    {
+        let frame = decode_frame(pkt, &mut scratch).unwrap();
+        assert_eq!(frame.kind, KIND_OBSERVATION);
+        let id = u16::from_le_bytes([frame.payload[0], frame.payload[1]]);
+        let (name, sig) = by_id
+            .get(&id)
+            .unwrap_or_else(|| panic!("emitted undeclared wire ID {id}"));
+        sig.decode(&frame.payload[2..])
+            .unwrap_or_else(|| panic!("failed to decode {name} (id {id})"));
+        seen_ids.push(id);
+    }
+
+    seen_ids.sort_unstable();
+    assert_eq!(seen_ids, (1u16..=13).collect::<Vec<_>>());
+}
+
+#[test]
+fn key_off_at_constant_low_battery_reaches_shutdown_within_120s() {
+    let mut sup = PowerSupervisor::new(PowerConfig::default());
+
+    // Enter Running with IGN ON.
+    sup.step(
+        1_000,
+        PowerInputs {
+            can_activity: true,
+            ign_on: true,
+            battery_mv: 12_600,
+            ..PowerInputs::default()
+        },
+    );
+    assert_eq!(sup.state(), PowerState::Running);
+
+    // Key-off while battery sits at a constant 9.0 V (<= 9.5 V cranking threshold).
+    let out = sup.step(
+        2_000,
+        PowerInputs {
+            ign_on: false,
+            acc_on: false,
+            battery_mv: 9_000,
+            ..PowerInputs::default()
+        },
+    );
+    assert_eq!(sup.state(), PowerState::KeyOffHoldUp);
+    assert!(out.linux_shutdown_req);
+
+    let mut reached_sleep = false;
+    for sec in 3..=120 {
+        let out = sup.step(
+            sec * 1_000,
+            PowerInputs {
+                ign_on: false,
+                acc_on: false,
+                battery_mv: 9_000,
+                ..PowerInputs::default()
+            },
+        );
+        if sup.state() == PowerState::DeepSleepStop2 {
+            assert!(!out.buck_boost_en);
+            assert!(out.in_stop2_sleep);
+            reached_sleep = true;
+            break;
+        }
+    }
+    assert!(reached_sleep, "failed to reach DeepSleepStop2 at 9.0 V within 120 s");
+
+    // Also verify key-off mid-CrankingRideThrough at 9.0 V exits to shutdown.
+    sup.step(
+        200_000,
+        PowerInputs {
+            ign_on: true,
+            battery_mv: 9_000,
+            ..PowerInputs::default()
+        },
+    );
+    assert_eq!(sup.state(), PowerState::Running);
+    sup.step(
+        201_000,
+        PowerInputs {
+            ign_on: true,
+            battery_mv: 9_000,
+            ..PowerInputs::default()
+        },
+    );
+    assert_eq!(sup.state(), PowerState::CrankingRideThrough);
+
+    sup.step(
+        202_000,
+        PowerInputs {
+            ign_on: false,
+            acc_on: false,
+            battery_mv: 9_000,
+            ..PowerInputs::default()
+        },
+    );
+    assert_eq!(sup.state(), PowerState::KeyOffHoldUp);
+    let out = sup.step(
+        222_000,
+        PowerInputs {
+            ign_on: false,
+            acc_on: false,
+            battery_mv: 9_000,
+            ..PowerInputs::default()
+        },
+    );
+    assert_eq!(sup.state(), PowerState::DeepSleepStop2);
+    assert!(!out.buck_boost_en);
+}
