@@ -1,0 +1,210 @@
+#!/sbin/openrc-run
+
+name="starship-xen-domains"
+description="Bring up Starship Xen Dom0 bridges and launch statically partitioned DomUs"
+
+extra_commands="status_domains verify_isolation"
+
+depend() {
+    need localmount
+    after modules udev udev-trigger xenstored xenconsoled xencommons
+}
+
+DOMAIN_DIR="${STARSHIP_XEN_DOMAIN_DIR:-/etc/xen/starship}"
+DOMAINS="${STARSHIP_XEN_DOMAINS:-adas-stub infotainment}"
+BOARD_MAC="${STARSHIP_DOM0_BOARD_MAC:-52:54:00:42:00:00}"
+WAN_MAC="${STARSHIP_DOM0_WAN_MAC:-52:54:00:42:00:20}"
+MGMT_MAC="${STARSHIP_DOM0_MGMT_MAC:-}"
+ADAS_BRIDGE="${STARSHIP_XEN_ADAS_BRIDGE:-xenbr-adas0}"
+ADAS_DOM0_CIDR="${STARSHIP_XEN_ADAS_DOM0_CIDR:-10.43.0.254/24}"
+SHUTDOWN_TIMEOUT="${STARSHIP_XEN_SHUTDOWN_TIMEOUT:-15}"
+
+find_iface_by_mac() {
+    target_mac="$1"
+    addr_file=""
+    mac=""
+    iface=""
+    [ -n "${target_mac}" ] || return 1
+    for addr_file in /sys/class/net/*/address; do
+        [ -r "${addr_file}" ] || continue
+        read -r mac < "${addr_file}" || continue
+        if [ "${mac}" = "${target_mac}" ]; then
+            iface="${addr_file%/address}"
+            printf '%s\n' "${iface##*/}"
+            return 0
+        fi
+    done
+    return 1
+}
+
+ensure_bridge() {
+    br="$1"
+    if [ ! -d "/sys/class/net/${br}" ]; then
+        ip link add name "${br}" type bridge
+    fi
+    # Disable STP forward delay for sub-second automotive boot
+    ip link set "${br}" type bridge stp_state 0 forward_delay 0 2>/dev/null || true
+    ip link set "${br}" up
+}
+
+attach_uplink_by_mac() {
+    br="$1"
+    mac="$2"
+    label="$3"
+    [ -n "${mac}" ] || return 0
+
+    iface=""
+    tries=0
+    while [ "${tries}" -lt 30 ]; do
+        if iface="$(find_iface_by_mac "${mac}")"; then
+            break
+        fi
+        tries=$((tries + 1))
+        sleep 0.1
+    done
+
+    if [ -z "${iface}" ]; then
+        ewarn "Dom0 ${label} NIC (${mac}) not present; leaving ${br} isolated"
+        return 0
+    fi
+
+    ip addr flush dev "${iface}" 2>/dev/null || true
+    ip link set "${iface}" master "${br}"
+    ip link set "${iface}" up
+}
+
+setup_bridges() {
+    # 1. board0 bridge: L2 link from Infotainment (10.42.0.2) to external Cluster (10.42.0.1)
+    ensure_bridge "xenbr-board0"
+    attach_uplink_by_mac "xenbr-board0" "${BOARD_MAC}" "board0"
+
+    # 2. wan0 bridge: dedicated iPhone/WAN uplink exclusively for Infotainment DomU
+    ensure_bridge "xenbr-wan0"
+    attach_uplink_by_mac "xenbr-wan0" "${WAN_MAC}" "wan0"
+
+    # 3. mgmt0 bridge: optional dev management bridge
+    ensure_bridge "xenbr-mgmt0"
+    attach_uplink_by_mac "xenbr-mgmt0" "${MGMT_MAC}" "mgmt0"
+
+    # 4. adas0 bridge: STRICTLY host-only internal IPC bridge (NO uplink, NO forwarding)
+    ensure_bridge "${ADAS_BRIDGE}"
+    if [ -n "${ADAS_DOM0_CIDR}" ]; then
+        ip addr replace "${ADAS_DOM0_CIDR}" dev "${ADAS_BRIDGE}" 2>/dev/null || true
+    fi
+    # Prevent Dom0 from accidentally routing WAN packets into ADAS IPC bridge
+    if [ -w /proc/sys/net/ipv4/ip_forward ]; then
+        printf '0\n' > /proc/sys/net/ipv4/ip_forward
+    fi
+}
+
+wait_for_xenstore() {
+    tries=0
+    while [ "${tries}" -lt 50 ]; do
+        if command -v xl >/dev/null 2>&1 && xl list >/dev/null 2>&1; then
+            return 0
+        fi
+        tries=$((tries + 1))
+        sleep 0.2
+    done
+    return 1
+}
+
+domain_running() {
+    dom="$1"
+    xl domid "${dom}" >/dev/null 2>&1
+}
+
+start_domain() {
+    dom="$1"
+    cfg="${DOMAIN_DIR}/${dom}.cfg"
+    if [ ! -f "${cfg}" ]; then
+        eerror "Missing Xen domain config: ${cfg}"
+        return 1
+    fi
+    if domain_running "${dom}"; then
+        einfo "Xen domain '${dom}' already running (domid $(xl domid "${dom}"))"
+        return 0
+    fi
+    einfo "Launching statically partitioned Xen domain '${dom}' from ${cfg}"
+    xl create "${cfg}"
+}
+
+start() {
+    ebegin "Starting Starship Xen Dom0 bridges and static domains"
+
+    if [ ! -e /proc/xen/privcmd ] && [ ! -e /dev/xen/privcmd ]; then
+        eend 1 "Not running under Xen Dom0 (/dev/xen/privcmd missing)"
+        return 1
+    fi
+
+    if ! wait_for_xenstore; then
+        eend 1 "Xen toolstack (xl / xenstored) did not become ready"
+        return 1
+    fi
+
+    setup_bridges
+
+    failed=0
+    for dom in ${DOMAINS}; do
+        if ! start_domain "${dom}"; then
+            eerror "Failed to launch Xen domain '${dom}'"
+            failed=1
+        fi
+    done
+
+    eend "${failed}"
+}
+
+stop() {
+    ebegin "Stopping Starship Xen DomUs"
+
+    # Shut down Infotainment first, then ADAS stub
+    rev_domains=""
+    for dom in ${DOMAINS}; do
+        rev_domains="${dom} ${rev_domains}"
+    done
+
+    for dom in ${rev_domains}; do
+        if ! domain_running "${dom}"; then
+            continue
+        fi
+        einfo "Shutting down Xen domain '${dom}'"
+        xl shutdown "${dom}" >/dev/null 2>&1 || true
+        waited=0
+        while [ "${waited}" -lt "${SHUTDOWN_TIMEOUT}" ]; do
+            if ! domain_running "${dom}"; then
+                break
+            fi
+            sleep 1
+            waited=$((waited + 1))
+        done
+        if domain_running "${dom}"; then
+            ewarn "Xen domain '${dom}' did not halt in ${SHUTDOWN_TIMEOUT}s; destroying"
+            xl destroy "${dom}" >/dev/null 2>&1 || true
+        fi
+    done
+
+    eend 0
+}
+
+status_domains() {
+    if ! command -v xl >/dev/null 2>&1; then
+        eerror "xl command not found"
+        return 1
+    fi
+    xl list
+    xl vcpu-list
+}
+
+verify_isolation() {
+    if ! command -v xl >/dev/null 2>&1; then
+        eerror "xl command not found"
+        return 1
+    fi
+    einfo "Xen scheduler and host info:"
+    xl info | grep -E '^(xen_version|nr_cpus|total_memory|virt_caps|xen_scheduler|xen_commandline)' || true
+    einfo "Static vCPU pinning:"
+    xl vcpu-list
+    einfo "Bridge membership (verifying ${ADAS_BRIDGE} has no WAN uplink):"
+    ip -br link show master "${ADAS_BRIDGE}" 2>/dev/null || true
+}
