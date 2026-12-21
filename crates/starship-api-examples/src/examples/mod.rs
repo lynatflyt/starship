@@ -436,6 +436,7 @@ mod tests {
                                     write_mode: WriteMode::ListenOnly,
                                 }),
                                 signals,
+                                properties: BTreeMap::new(),
                             },
                         }
                     }
@@ -689,6 +690,7 @@ mod tests {
                         source_ready: false,
                         adapter: None,
                         signals: BTreeMap::new(),
+                        properties: BTreeMap::new(),
                     },
                 };
                 stream.write_all(&encode_veh(&resp).unwrap()).unwrap();
@@ -710,6 +712,7 @@ mod tests {
                         source_ready: false,
                         adapter: None,
                         signals: BTreeMap::new(),
+                        properties: BTreeMap::new(),
                     },
                 };
                 stream.write_all(&encode_veh(&resp).unwrap()).unwrap();

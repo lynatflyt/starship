@@ -77,6 +77,26 @@ impl SessionQueue {
 }
 
 impl Pending {
+    pub fn action(&self) -> &Action {
+        &self.action
+    }
+
+    pub fn is_live(&self) -> bool {
+        !self.result.is_closed() && Instant::now() < self.deadline
+    }
+
+    pub fn finish(self, status: CommandStatus) {
+        if self.result.is_closed() {
+            return;
+        }
+        let status = if Instant::now() >= self.deadline {
+            CommandStatus::Expired
+        } else {
+            status
+        };
+        let _ = self.result.send(status);
+    }
+
     pub fn dispatch(self, send: impl FnOnce(Action) -> CommandStatus) {
         if self.result.is_closed() {
             return;

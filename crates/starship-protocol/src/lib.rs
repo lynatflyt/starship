@@ -8,4 +8,5 @@ pub mod phone_ipc;
 pub mod protostar;
 pub mod vehicle_ipc;
 pub mod vehicle_signals;
+pub mod vhal_wire;
 pub mod widget_ipc;

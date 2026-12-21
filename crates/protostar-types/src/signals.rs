@@ -1,7 +1,10 @@
 use core::fmt::{self, Write};
 use core::marker::PhantomData;
 
-use crate::{Encoding, Error, SignalKind, WriteMode, PROTOCOL_VERSION};
+use crate::{
+    vhal::{AreaId, PropertyKey, VehicleProperty},
+    Encoding, Error, SignalKind, WriteMode, PROTOCOL_VERSION,
+};
 
 /// Canonical vehicle signals understood by Starship's `starship-vehicled` and UIs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,6 +60,18 @@ impl CanonicalSignal {
             Self::EngineRpm => SignalKind::Integer,
             Self::DriverDoorAjar | Self::DriverDoorLocked => SignalKind::Boolean,
         }
+    }
+
+    pub const fn property_key(self) -> PropertyKey {
+        PropertyKey::from_canonical(self)
+    }
+
+    pub const fn property(self) -> VehicleProperty {
+        self.property_key().property
+    }
+
+    pub const fn area_id(self) -> AreaId {
+        self.property_key().area_id
     }
 }
 

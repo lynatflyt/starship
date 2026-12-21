@@ -2,7 +2,10 @@ mod cluster;
 mod ipc;
 mod outbound;
 mod policy;
+mod protostar_source;
 mod serial;
+mod source;
+mod vhal_source;
 
 use anyhow::{bail, ensure, Context, Result};
 use policy::Policy;
@@ -53,9 +56,14 @@ async fn main() -> Result<()> {
     let (state, updates) = watch::channel(initial);
     let (queue, mut commands) = outbound::channel();
     let mut terminate = signal(SignalKind::terminate())?;
+    let mut vehicle_source = if cluster {
+        Some(source::from_env(policy.adapter_profile.as_deref())?)
+    } else {
+        None
+    };
     let run_role = async {
         if cluster {
-            let endpoint = env::var_os("STARSHIP_PROTOSTAR_DEVICE").map(PathBuf::from);
+            let mut vehicle_source = vehicle_source.take().expect("cluster source configured");
             let serve_board = async {
                 match board_endpoint.as_ref() {
                     Some(ep) => {
@@ -73,12 +81,7 @@ async fn main() -> Result<()> {
             };
             tokio::try_join!(
                 serve_board,
-                cluster::run(
-                    endpoint.as_deref(),
-                    policy.adapter_profile.as_deref(),
-                    &state,
-                    &mut commands,
-                )
+                cluster::run_source(vehicle_source.as_mut(), &state, &mut commands)
             )?;
             Ok(())
         } else {

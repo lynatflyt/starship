@@ -10,12 +10,17 @@ extern crate std;
 
 pub mod adapter;
 pub mod signals;
+pub mod vhal;
 pub mod wire;
 
 pub use adapter::AdapterSession;
 pub use signals::{
     AdapterInfo, CanonicalSignal, DriverDoorAjar, DriverDoorLocked, EngineRpm, ManifestDef,
     ObservationValue, ProtoStarSignal, SignalBinding, SignalDef, SourceStatus, VehicleSpeed,
+};
+pub use vhal::{
+    area, AccessMode, AreaId, ChangeMode, PropertyKey, PropertySelector, PropertySpec,
+    VehicleAreaType, VehicleGear, VehicleLightState, VehicleProperty, VehicleTurnSignal,
 };
 pub use wire::{
     cobs_decode, cobs_encode, crc16, decode_frame, encode_frame, HelloMatcher, RawFrame,

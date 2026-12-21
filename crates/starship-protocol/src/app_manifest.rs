@@ -1,6 +1,6 @@
 //! Application manifest parsing, capability definitions, and mandatory reason validation.
 
-use crate::vehicle_signals::VehicleSignal;
+use crate::vehicle_signals::PropertySelector;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::{collections::HashSet, fmt, str::FromStr};
 
@@ -114,7 +114,7 @@ impl FromStr for Capability {
             }
             _ if s.starts_with("vehicle.read:") => {
                 let target = &s["vehicle.read:".len()..];
-                if target != "*" && VehicleSignal::from_name(target).is_none() {
+                if target != "*" && PropertySelector::parse(target).is_none() {
                     return Err(format!("unknown vehicle signal in '{s}'"));
                 }
                 Ok(Self::VehicleRead(target.to_owned()))
@@ -401,7 +401,12 @@ impl AppManifest {
 
     pub fn allows_vehicle_signal(&self, signal: &str) -> bool {
         self.capabilities.iter().any(|g| match &g.capability {
-            Capability::VehicleRead(target) => target == "*" || target == signal,
+            Capability::VehicleRead(target) => {
+                target == "*"
+                    || target == signal
+                    || PropertySelector::parse(target)
+                        .is_some_and(|selector| selector.matches_signal_name(signal))
+            }
             _ => false,
         })
     }

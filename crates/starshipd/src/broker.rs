@@ -1006,6 +1006,9 @@ fn filter_vehicle_response(resp: VehicleResponse, manifest: &AppManifest) -> Veh
             state
                 .signals
                 .retain(|name, _| manifest.allows_vehicle_signal(name));
+            state
+                .properties
+                .retain(|name, _| manifest.allows_vehicle_signal(name));
             VehicleResponse::State { state }
         }
         other => other,
@@ -1665,6 +1668,7 @@ mod tests {
                                 source_ready: true,
                                 adapter: None,
                                 signals,
+                                properties: BTreeMap::new(),
                             },
                         };
                         stream.write_all(&veh_encode(&resp).unwrap()).await.unwrap();
