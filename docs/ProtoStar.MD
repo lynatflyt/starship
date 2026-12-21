@@ -79,7 +79,7 @@ The Rust receiver in [`protostar.rs`](../crates/starship-protocol/src/protostar.
 
 Starship adopts an Android VHAL-inspired **Property + Area + Access + ChangeMode** data model in pure `#![no_std]` Rust ([`protostar-types::vhal`](../crates/protostar-types/src/vhal.rs)) with zero Binder/AIDL coupling, while preserving 100% wire backward compatibility with ProtoStar 1.0 dot names.
 
-Every canonical reading is addressed by a `PropertyKey { property: VehicleProperty, area_id: u32 }` paired with static `PropertySpec` metadata (`area_type`, `access`, `change_mode`, `unit`, `requires_freshness`) and standard AOSP numeric property IDs and area bitmasks (`VehicleAreaDoor`, `VehicleAreaSeat`, `VehicleAreaWindow`, `VehicleAreaWheel`, `VehicleAreaMirror`).
+Every canonical reading is addressed by a `PropertyKey { property: VehicleProperty, area_id: u32 }` paired with static `PropertySpec` metadata (`area_type`, `access`, `change_mode`, `unit`, `requires_freshness`) and standard AOSP numeric property IDs and area bitmasks (`VehicleAreaDoor`, `VehicleAreaSeat` — also shared by `Hvac` zones — `VehicleAreaWindow`, `VehicleAreaWheel`, `VehicleAreaMirror`).
 
 | Property (`VehicleProperty`) | AOSP ID | Canonical name | Legacy v1 alias | Area type | Value / Unit | Access | Change mode |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -90,7 +90,7 @@ Every canonical reading is addressed by a `PropertyKey { property: VehicleProper
 | `GearSelection` | `0x11400400` | `transmission.gear` | — | `global` | Integer (`VehicleGear` bitmask: Park `0x4`, Reverse `0x2`, Neutral `0x1`, Drive `0x8`, ...) | `read` | `on_change` |
 | `FuelLevel` | `0x11600307` | `fuel.level` | — | `global` | Number `0..=100` (`%`), freshness required | `read` | `continuous` |
 | `EvBatteryLevel` | `0x11600309` | `ev.battery_level` | — | `global` | Number `0..=100` (`%`), freshness required | `read` | `continuous` |
-| `HvacTemperatureSet` | `0x15600503` | `hvac.temperature_set@<area>` | — | `hvac` (`Seat` bitmasks e.g. `row1_left`, `row1_right`) | Number (`°C` or `C`) | `read_write` | `on_change` |
+| `HvacTemperatureSet` | `0x15600503` | `hvac.temperature_set@<area>` | — | `hvac` (`Seat` bitmasks e.g. `row1_left`, `row1_right`) | Number (`°C`) | `read_write` | `on_change` |
 | `TurnSignalState` | `0x11400408` | `lights.turn_signal` | — | `global` | Integer (`0` none, `1` right, `2` left, `3` both) | `read` | `on_change` |
 | `HazardLightsState` | `0x11400E03` | `lights.hazard` | — | `global` | Boolean, no unit | `read` | `on_change` |
 | `TirePressure` | `0x17600309` | `tires.pressure@<area>` | — | `wheel` (`front_left` `0x1`, `front_right` `0x2`, `rear_left` `0x4`, `rear_right` `0x8`) | Nonnegative number (`kPa`), freshness required | `read` | `continuous` |
@@ -167,7 +167,9 @@ The bench (`crates/protostar-bench`) and headless simulator (`scripts/protostar-
 4. **Keep the session and the observations fresh.** Publish periodic measurements at their intended cadence and forward changes to event-driven signals. Send heartbeats while there is no telemetry. Report source continuity loss with `SOURCE_STATUS = 0` so the host invalidates readings.
 5. **Test through the cluster.** Start Starship before the adapter exists. Then connect, confirm the manifest and initial readings, change the door and speed, pause speed while keeping the link alive, and detach and reconnect. The cluster should remain running throughout.
 
-The interactive Qt 6 bench is [`protostar-bench`](../crates/protostar-bench/src/main.rs), and the headless/scripted simulator is [the host simulator](../scripts/protostar-sim.py). Its control socket stays on the host. Its `set` commands change simulated inputs and are separate from the ProtoStar wire protocol.
+The interactive Qt 6 bench is [`protostar-bench`](../crates/protostar-bench/src/main.rs), which emits the `sim.vhal` profile (24 VHAL signals: wire IDs `1..=4` identical to `sim.basic` for backward compatibility, plus `5..=24` for the extended property + area catalog) organized across 5 control tabs (**Drive**, **Doors**, **Warnings**, **Climate & Tires**, and **Link & Faults**). The headless/scripted simulator is [the host simulator](../scripts/protostar-sim.py). Its control socket stays on the host. Its `set` commands change simulated inputs and are separate from the ProtoStar wire protocol.
+
+For an always-on `#![no_std]` Cortex-M reference adapter with CAN-to-VHAL decoding, power/wake supervision, and hardware safety gating, see [`firmware/protostar-vip/README.md`](../firmware/protostar-vip/README.md).
 
 After building the workspace binaries with `cargo build --locked --workspace`, run `./scripts/test-protostar.sh` on Linux with Python 3, Weston, and the headless GL backend and kiosk shell. For the container test path, see [Attach the host-side ProtoStar simulator](../README.md#attach-the-host-side-protostar-simulator).
 
@@ -176,7 +178,7 @@ After building the workspace binaries with `cargo build --locked --workspace`, r
 `starship-vehicled` decouples transport ingestion from state tracking, freshness expiration, and policy projection via the [`VehicleSource`](../crates/starship-vehicled/src/source.rs) trait. Each backend emits normalized `SourceEvent`s (`Connected`, `SourceStatus`, `Observation`, `ClearObservation`, `Disconnected`) into the shared cluster state tracker:
 
 - **`ProtoStarSource`** (`STARSHIP_VEHICLE_SOURCE=protostar`, default): reads COBS + CRC-16 frames from `STARSHIP_PROTOSTAR_DEVICE` (raw 115200 8N1 serial/PTY), enforces sequence continuity and `HELLO` resync recovery, and supports both ProtoStar 1.0 legacy signal names and zoned VHAL property names.
-- **`VhalSource`** (`STARSHIP_VEHICLE_SOURCE=vhal`): connects to `STARSHIP_VHAL_ENDPOINT` (Unix socket path or `tcp://<addr>:<port>`) speaking the length-prefixed AOSP VHAL bridge wire protocol ([`vhal_wire.rs`](../crates/starship-protocol/src/vhal_wire.rs), modeled on [`proto/vhal_vehicle.proto`](../crates/starship-protocol/proto/vhal_vehicle.proto)). It ingests AOSP `VehiclePropConfig` and `VehiclePropValue` events (including automatic `m/s` → `km/h` conversion for `PERF_VEHICLE_SPEED` when advertised in `m/s`), preserves `SOURCE_STATUS` continuity and `stale_after_ms` freshness tracking, and dispatches writable property commands such as `HVAC_TEMPERATURE_SET` when `write_mode` is `enabled`.
+- **`VhalSource`** (`STARSHIP_VEHICLE_SOURCE=vhal`): connects to `STARSHIP_VHAL_ENDPOINT` (Unix socket path or `tcp://<addr>:<port>`) speaking the length-prefixed AOSP VHAL bridge wire protocol ([`vhal_wire.rs`](../crates/starship-protocol/src/vhal_wire.rs), modeled on [`proto/vhal_vehicle.proto`](../crates/starship-protocol/proto/vhal_vehicle.proto)). It uses a cancel-safe `VhalFrameReader` (preserving partial header/payload progress across `tokio::select!` cancellations), ingests AOSP `VehiclePropConfig` and `VehiclePropValue` events (including automatic `m/s` → `km/h` conversion for `PERF_VEHICLE_SPEED` when advertised in `m/s`), preserves `SOURCE_STATUS` continuity and `stale_after_ms` freshness tracking, and dispatches writable property commands such as `HVAC_TEMPERATURE_SET` when `write_mode` is `enabled`, with bounded in-flight tracking (`MAX_PENDING_SETS = 8`) and periodic expiry reaping.
 
 ## What Starship does with the data
 

@@ -8,12 +8,13 @@
    - **`DeepSleepStop2` (~30 µA):** Main Linux SBCs are completely powered off (`buck_boost_en = false`, CAN transceiver `STB` high).
    - **`PreBootWake`:** Body CAN `RXD` or door-unlock GPIO IRQ wakes the MCU, asserts `buck_boost_en`, and starts Linux cold boot (~3–5 s) while caching initial CAN signals in RAM.
    - **`FalseWakeCooldown`:** If `IGN`/`ACC` stays LOW and CAN goes quiet (~90 s default), signals Linux clean shutdown, drops `buck_boost_en`, and returns to `STOP2`.
-   - **`CrankingRideThrough`:** Rides through 6–9 V starter cranking dips without tripping brownout or watchdog resets.
-   - **`KeyOffHoldUp`:** Holds `buck_boost_en` high for 15–30 s (`20 s` default) after `IGN`/`ACC` drops so Linux flushes logs and unmounts cleanly.
+   - **`CrankingRideThrough`:** Rides through 6–9 V starter cranking dips (`<= 9.5 V` default) while `IGN` or `ACC` is active without tripping brownout or watchdog resets.
+   - **`KeyOffHoldUp`:** Holds `buck_boost_en` high for 15–30 s (`20 s` default) after `IGN`/`ACC` drops so Linux flushes logs and unmounts cleanly. Key-off (`!ign_on && !acc_on`) takes precedence over low-voltage cranking ride-through in both `Running` and `CrankingRideThrough`, so a `<= 9.5 V` key-off always transitions `KeyOffHoldUp -> DeepSleepStop2`.
    - **`WatchdogRecoveryReset`:** Power-cycles the Linux rail (`500 ms` pulse) if the `starship-vehicled` heartbeat times out.
 
 2. **CAN-to-VHAL Decoder & ProtoStar 1.0 Bridge (`src/can_decoder.rs`)**
    - Decodes raw 8-byte CAN frames (`vip.dbc.v1` example DBC profile: `0x100` powertrain, `0x200` body/doors) into `protostar_types::vhal::VehicleProperty` + `AreaId` observations (`PerfVehicleSpeed`, `EngineRpm`, `GearSelection`, `DoorPos`, `DoorLock`).
+   - Declares all 13 manifest signal definitions (`1..=13`) in `vip_profile::SIGNALS`: speed (`1`), driver door ajar (`2`), RPM (`3`), driver door locked (`4`), transmission gear (`5`), passenger/rear-left/rear-right/hood/trunk doors ajar (`6..=10`), and passenger/rear-left/rear-right cabin locks (`11..=13`).
    - Emits COBS + CRC-16 frames via `protostar_types::AdapterSession` with zero heap allocation.
 
 3. **Hardware Safety Gate & Instant Chimes (`src/safety_gate.rs`)**

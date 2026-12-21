@@ -7,9 +7,10 @@ Designed for microcontroller adapters translating vehicle bus messages (CAN, LIN
 ## Features
 
 - Zero default dependencies (`core` only, `#![no_std]`, `#![forbid(unsafe_code)]`)
-- Typed canonical signals (`VehicleSpeed`, `EngineRpm`, `DriverDoorAjar`, `DriverDoorLocked`) with `From` / `TryFrom` conversions and `SignalBinding<T>` compile-time signal bindings
+- Typed canonical signals (`VehicleSpeed`, `EngineRpm`, `DriverDoorAjar`, `DriverDoorLocked`) with `From` / `TryFrom` conversions, `SignalBinding<T>` compile-time signal bindings, and the built-in `sim_basic` manifest profile
+- `#![no_std]` Android VHAL-inspired `vhal` module (`VehicleProperty`, `VehicleAreaType`, `area`, `AccessMode`, `ChangeMode`, `PropertySpec`, `PropertyKey`, `PropertySelector`, `AreaId`, `VehicleGear`, `VehicleTurnSignal`, `VehicleLightState`) with zero Binder/AIDL coupling and bidirectional mapping to ProtoStar 1.0 canonical signals
 - `AdapterSession` state machine (`HELLO` detection, sequence tracking, zero-alloc `ManifestDef` serialization, COBS + CRC-16/IBM-3740 framing)
-- Optional `alloc` and `std` features
+- Optional `alloc` and `std` features (`std` enables `PropertyKey::zoned_name` / `wire_name` and `std::error::Error`)
 
 ## Microcontroller usage example
 

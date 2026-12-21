@@ -79,7 +79,7 @@ Production Cluster images strictly enforce Starship's least-privilege identity t
 - Pets `/dev/watchdog` every 5 s **only** when both critical daemons pass **process-state + bounded application-level IPC probes** (`STARSHIP_WATCHDOG_PROBE_TIMEOUT=2s`):
   1. `starship-vehicled` is running (not `SIGSTOP`/`T`/`t`/`Z`/`X` in `/proc/<pid>/stat`) **and** responds within 2 s to a length-prefixed JSON `Request::GetState` probe over `/run/starship-vehicle/vehicle.sock` (dropping probe credentials to UID `10003` / GID `10006` when run as root so `SO_PEERCRED` policy grants `get_state`).
   2. `starshipd` is running (not stopped/zombie) **and** its single-threaded Tokio event loop responds within 2 s with a valid `'0'`/`'1'` state byte on `/run/starship/starship-*/cluster-widget-state.sock`.
-- If either daemon crashes, deadlocks, or receives `SIGSTOP` (even though its PID and bound socket still exist), the probe fails immediately; after 3 consecutive failures (15 s), `starship-watchdog` logs a critical fault and exits **without** writing Magic Close (`'V'`), letting the SoC hardware watchdog force a clean hardware reset.
+- If either daemon crashes, deadlocks, or receives `SIGSTOP` (even though its PID and bound socket still exist), the probe fails immediately; after 3 consecutive failures (15 s), `starship-watchdog` logs a critical fault and exits **without** writing Magic Close (`'V'`), letting the SoC hardware watchdog force a clean hardware reset. Both IPC probes prefer `python3` when present and fall back to `socat` (with `setpriv` credential drop for `vehicle.sock`), so `socat` is explicitly allowlisted in `deploy/cluster-hardened/prod-strip.list` (`allow-package:socat`) and installed in `starship-cluster-image.bb`.
 
 ### Kernel Hardening (`sysctl-cluster.conf` & `kernel/cluster-arm64.cfg`)
 
@@ -122,6 +122,8 @@ Outputs:
 ```bash
 ./scripts/test-cluster-hardening.sh
 ```
+
+Verifies script syntax, `fstab.ro`, `sysctl-cluster.conf`, `cluster-arm64.cfg`, `starship-watchdog` bounded IPC probe invariants, `meta-starship` BitBake recipes & `LIC_FILES_CHKSUM`, mock rootfs stripping (including negative tests rejecting `dev-reload` and mismatched UIDs/GIDs), optional `veritysetup` smoke check, and live vs `SIGSTOP` vs hung-socket regression tests for `starship-watchdog`.
 
 ### Yocto Bare-Metal Production Build (`meta-starship`)
 

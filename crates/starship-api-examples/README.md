@@ -18,8 +18,9 @@ Every containerized Starship app ships a `manifest.json` validated by `starshipd
 2. **Cluster Widget API (`cluster_widget` / `widget_ipc`) — Zero Untrusted Code**
    - Cluster never receives or executes ELF binaries from Infotainment.
    - When running under `starshipd`, requests `BrokerCapability::ClusterWidget` over `STARSHIP_BROKER_FD` and receives the host relay socket via `SCM_RIGHTS` (falling back to `STARSHIP_WIDGET_HOST_SOCKET` only in standalone preview mode).
-   - **Mode A (`StructuredCard`)**: Negotiates `WidgetPayloadMode::StructuredCard` and pushes validated `TurnByTurn`, `NowPlaying`, and `StatusCard` payloads rendered by trusted QML templates inside `starship-shell`.
-   - **Mode B (`FrameStream`)**: Negotiates `WidgetPayloadMode::FrameStream` (320×240 `Rgba8888`, 15 FPS cap), renders a procedural radar/route frame locally on Infotainment, and streams validated pixel frames over `board0` to `starship-shell`.
+   - **Mode A (`StructuredCard`)**: Negotiates `WidgetPayloadMode::StructuredCard` and pushes validated `TurnByTurn`, `NowPlaying`, and `StatusCard` payloads rendered by trusted QML templates (`textFormat: Text.PlainText`) inside `starship-shell`.
+   - **Mode B (`FrameStream`)**: Requests `FrameFormat::Jpeg` up to `MAX_FRAME_WIDTH×MAX_FRAME_HEIGHT` (`2048×1536`) / `MAX_FRAME_FPS` (`30`), which Cluster negotiates down to its authoritative `SlotGeometry` (physical/DPR-scaled dimensions, format, `max_fps`, and credit window). Adapts dynamically to `HostEvent::Reconfigure` and respects `FrameAck` credit backpressure, skipping stale frames when credits are full.
+   - Includes the live **Mode B · Stream Content & Framerate Test** panel with selectable scenes (`FPS Sweep`, `Radar`, `Highway`, `Color Wave`), target framerates (`5`/`15`/`24`/`30 fps`), accent palette (`Cyan`, `Green`, `Amber`, `Rose`), JPEG quality (`Q60`/`Q82`/`Q92`), and live rolling `Ack FPS`, frame size (`KiB`), and backpressure `drop` counters.
    - Includes heartbeat lease controls (`Auto-HB` toggle) to demonstrate automatic fade-to-idle when a lease expires.
 
 3. **Vehicle Data API (`vehicle_data` / `vehicle_ipc`)**

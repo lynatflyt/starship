@@ -82,3 +82,8 @@ veritysetup format \
   tmp/deploy/images/${MACHINE}/starship-cluster-image-${MACHINE}.rootfs.verity
 ```
 Pass the resulting `Root hash` (signed via FIT image / U-Boot verified boot) on the kernel command line (`dm-mod.create=...`).
+
+## Hardware Watchdog & Verification
+
+- `starship-cluster-image.bb` installs `watchdog` and `socat` (alongside `iproute2`). Under `systemd`, `starship-cluster_0.1.0.bb` configures `RuntimeWatchdogSec=15s` / `RebootWatchdogSec=30s`; under OpenRC/`sysvinit`, it installs `deploy/cluster-hardened/openrc/starship-watchdog`, which checks `/proc/<pid>/stat` (rejecting `SIGSTOP`/`T`/`t`/`Z`/`X`) and runs bounded IPC probes against `vehicle.sock` (`get_state`) and `cluster-widget-state.sock` (`'0'`/`'1'` byte), falling back to `socat` (with `setpriv` when run as root) so probes work without Python.
+- Run `./scripts/test-cluster-hardening.sh` to validate `meta-starship` layer/recipe invariants, `LIC_FILES_CHKSUM`, `prod-strip.list` (`allow-package:socat`), hardened `fstab.ro` / `sysctl-cluster.conf` / `cluster-arm64.cfg`, mock rootfs stripping, and live vs `SIGSTOP` vs hung-socket regression tests for `starship-watchdog`.

@@ -190,17 +190,24 @@ Apps can remain running in a background cgroup (`cpu_weight_bg`) when another ap
 
 ---
 
-## 7. Zero-Untrusted-Code Cluster Widgets (`widget_ipc`)
+## 7. Zero-Untrusted-Code Cluster Widgets (`widget_ipc` v2)
 
 The Cluster board is safety-adjacent and **never receives, caches, or executes untrusted ELF binaries** from Infotainment (`memfd_create` / `fexecve` / foreign child spawning are completely absent from Cluster `starshipd`). Instead, Infotainment apps execute all widget logic inside their own sandboxed container and push **validated, bounded data payloads** over `board0` (`WIDGET_BOARD_SOCKET`) in one of two negotiated modes:
 
 1. **Mode A — Structured Native Cards (`WidgetPayloadMode::StructuredCard`)**:
    - Infotainment sends typed `CardPayload` updates (`NowPlaying`, `TurnByTurn`, `StatusCard`) with strict character length, item count, and control-character validation.
-   - Cluster `starshipd` independently re-validates every payload, enforces update rate limits and a liveness lease timeout, and forwards trusted `ClusterPresentation::Card` updates over `STARSHIP_CLUSTER_WIDGET_STATE_SOCKET` to `starship-shell`, which renders them using built-in trusted QML templates in the Right-50% slot.
+   - Cluster `starshipd` independently re-validates every payload, enforces token-bucket rate limits and a liveness lease timeout, and forwards trusted `ClusterPresentation::Card` updates over `STARSHIP_CLUSTER_WIDGET_STATE_SOCKET` to `starship-shell`, which renders them using built-in trusted QML templates with `textFormat: Text.PlainText` in the Right-50% slot.
 2. **Mode B — Bounded Frame Stream (`WidgetPayloadMode::FrameStream`)**:
-   - For rich custom visuals (such as Maps radar/navigation views), Infotainment renders frames on its own GPU and streams bounded `FramePayload` pixels (`Rgba8888`, `Rgb888`, `Png`, or `Jpeg`) capped at `<= 1024×1024`, hard raw/compressed byte caps (`4 MiB` raw / `512 KiB` compressed), magic-header verification, and FPS throttling (`<= 30 FPS`).
+   - For rich custom visuals (such as Maps radar/navigation views), Infotainment renders frames on its own GPU and streams bounded `FramePayload` pixels capped by format:
+     - **Compressed (`Jpeg`, `Png`)**: up to `2048×1536` and `1 MiB` (`MAX_FRAME_ENCODED_BYTES`).
+     - **Raw uncompressed (`Rgba8888`, `Rgb888`)**: up to `1024×1024` and `4 MiB` (`MAX_FRAME_RAW_BYTES`).
+   - Both Rust (`widget_ipc.rs`: `parse_png_dimensions` / `parse_jpeg_dimensions`) and C++ (`cluster_model.cpp`: `parsePngDimensions` / `parseJpegDimensions` / `validateEncodedHeaderMatches`) perform pre-decode PNG `IHDR` and JPEG `SOF` exact-dimension match checks before invoking `QImage::fromData`, preventing decompression bombs and bound bypasses.
    - Cluster `starshipd` validates every frame against the negotiated bounds and rate limiter before publishing `ClusterPresentation::Frame` (latest-wins) to `starship-shell`, which displays it via a trusted `QQuickImageProvider` (`image://clusterwidget/...`) without executing a single byte of foreign code.
-3. **Fail-Safe Fade-to-Idle & Reconnects**:
+3. **Cluster-Authoritative `SlotGeometry`, Dynamic `Reconfigure` & End-to-End Pacing**:
+   - `STARSHIP_CLUSTER_WIDGET_STATE_SOCKET` is bidirectional: `starship-shell` reports `ShellReport::SlotGeometry` (physical/logical resolution, fixed-point `scale_x100` DPR, `safe_insets`, preferred `supported_formats`, `max_fps`, and `max_frame_bytes`) and `ShellReport::FramePresented { seq }` back to Cluster `starshipd`.
+   - When `SlotGeometry` changes during an active `FrameStream` session, Cluster re-negotiates the mode, resets the token-bucket `PayloadRateLimiter`, emits `Reconfigure` to Infotainment, and keeps a **500 ms** resize grace window (`RESIZE_GRACE_WINDOW`) so in-flight frames from the previous geometry are not dropped.
+   - Flow control uses credit-based pacing (`DEFAULT_CREDIT_WINDOW = 3`, `MAX_CREDIT_WINDOW = 4`), releasing one credit per `FrameAck` driven end-to-end by `ShellReport::FramePresented` (with a **200 ms** `FRAME_ACK_FALLBACK_TIMEOUT` safety net if no presentation report arrives in time).
+4. **Fail-Safe Fade-to-Idle & Reconnects**:
    - If an Infotainment app closes its session, stalls past the lease timeout, violates payload/rate limits, or Infotainment reboots/disconnects, Cluster `starshipd` immediately publishes `ClusterPresentation::Idle`, fading the Right-50% slot cleanly back to opaque white without disrupting the Left-50% speedometer or requiring a Cluster restart.
 
 ---

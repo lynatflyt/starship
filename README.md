@@ -30,7 +30,7 @@ These images exercise the userspace startup architecture. The `deploy/` director
 The cluster visualizer (`starship-shell`, driven by `crates/starship-shell/qml/cluster.qml` and embedded **Allo Variable**) uses a light (`#ffffff`) 50/50 split layout inside the main display zone:
 
 - **Left 50% (Driver information)**: Houses the animated circular dial speedometer above the non-speed telemetry grid (engine RPM, driver door, driver lock, and source/feed status). Speed ticks and labels (`5` km/h steps starting from `0` at the bottom) rotate clockwise around the left-edge pivot and scroll cleanly across the clip bounds without a digital km/h readout; an acceleration/braking needle tilts upward during acceleration, downward during braking, and centers while stopped or cruising, dynamically shifting font weight (`wght`) along the arc toward the needle.
-- **Right 50% (`ClusterWidget` slot)**: Rendered natively inside `starship-shell` with zero untrusted code on Cluster; stays opaque white when idle and fades smoothly (`STARSHIP_CLUSTER_WIDGET_STATE_SOCKET`) to display validated native cards (`NowPlaying`, `TurnByTurn`, `StatusCard`) or bounded pixel frame streams (`Rgba8888`/`Rgb888`/`Png`/`Jpeg`) tunneled from Infotainment.
+- **Right 50% (`ClusterWidget` slot)**: Rendered natively inside `starship-shell` with zero untrusted code on Cluster; stays opaque white when idle and fades smoothly (`STARSHIP_CLUSTER_WIDGET_STATE_SOCKET`) to display validated native cards (`NowPlaying`, `TurnByTurn`, `StatusCard`) or hi-res `SlotGeometry`-negotiated pixel frame streams (compressed `Jpeg`/`Png` up to `2048×1536` / `1 MiB` and `30 fps` max; raw `Rgba8888`/`Rgb888` bounded to `1024×1024` / `4 MiB`) with credit-based flow control and pre-decode dimension validation tunneled from Infotainment.
 
 ## QEMU VMs & live binary push
 
@@ -45,10 +45,10 @@ For testing closer to production (real `/dev/ttyUSB0`, `virtio-gpu-gl` Venus/Zin
 
    Network initialization is backgrounded (`loopback` stays in `boot`, `networking` runs in parallel `default`, and `starship-wan-net` manages Infotainment's SSH `mgmt0` static IP and `iphone_wan` DHCP asynchronously) so the UI boots first in under 5 seconds without waiting for DHCP.
 
-2. Launch one or both QEMU instances (each profile runs in its own VM with isolated disk, monitor socket, and SSH port—`2222` for `cluster`, `2223` for `infotainment`). Defaults mirror Starship's asymmetric target hardware:
-   - **`cluster`** (Radxa Zero 3E-class profile): `1024 MB` RAM, `2` vCPUs, lightweight `virtio-gpu-gl` (no Venus `hostmem=256M` reservation unless explicitly overridden).
+2. Launch one or both QEMU instances (each profile runs in its own VM with isolated disk, monitor socket, and SSH port—`2222` for `cluster`, `2223` for `infotainment`, GTK display `gtk,gl=on,show-cursor=on`). Defaults mirror Starship's asymmetric target hardware:
+   - **`cluster`** (Radxa Zero 3E-class profile): `1024 MB` RAM, `2` vCPUs, VirtIO-GPU Venus (`virtio-gpu-gl,blob=on,venus=on,hostmem=256M` when `/dev/udmabuf` is accessible; fallback `virtio-gpu-gl`).
    - **`infotainment`** (Main Compute Unit profile): `4096 MB` RAM, `4` vCPUs, VirtIO-GPU Venus (`virtio-gpu-gl,blob=on,venus=on,hostmem=256M` when `/dev/udmabuf` is accessible; fallback `virtio-gpu-gl`).
-   - Override per profile (`STARSHIP_QEMU_CLUSTER_{MEMORY,CPUS,GPU_DEVICE}`, `STARSHIP_QEMU_INFOTAINMENT_{MEMORY,CPUS,GPU_DEVICE}`) or globally (`STARSHIP_QEMU_{MEMORY,CPUS,GPU_DEVICE}`):
+   - Override per profile (`STARSHIP_QEMU_CLUSTER_{MEMORY,CPUS,GPU_DEVICE}`, `STARSHIP_QEMU_INFOTAINMENT_{MEMORY,CPUS,GPU_DEVICE}`), display (`STARSHIP_QEMU_DISPLAY`), or globally (`STARSHIP_QEMU_{MEMORY,CPUS,GPU_DEVICE}`). When launching `both`, `scripts/run-qemu.sh` waits on both VMs and shuts them down cleanly with bounded `SIGTERM` → 3 s grace → `SIGKILL` cleanup:
 
    ```sh
    make cluster
@@ -81,10 +81,13 @@ For testing closer to production (real `/dev/ttyUSB0`, `virtio-gpu-gl` Venus/Zin
 ## Architecture & protocol docs
 
 - [docs/ISOLATION_ARCHITECTURE.md](docs/ISOLATION_ARCHITECTURE.md) — 4-tier defense-in-depth & Freedom From Interference (FFI) architecture (ProtoStar VIP MCU, physically isolated Radxa Zero 3E Cluster SBC, Xen Type-1 hypervisor on the Main Compute Unit, blast-radius matrix, and ISO 26262 / Snapdragon Ride Flex alignment).
+- [docs/XEN_HYPERVISOR.md](docs/XEN_HYPERVISOR.md) — Main Compute Unit Xen Type-1 ARM64 EL2 static partitioning (`sched=null`, disjoint vCPU/RAM pinning, isolated read-only ADAS stub, and `test-xen-isolation.sh`).
+- [docs/CLUSTER_HARDENING.md](docs/CLUSTER_HARDENING.md) — Immutable read-only Cluster OS profile (`erofs`/`squashfs` + `dm-verity`), `prod-strip.list`, `starship-watchdog` bounded IPC probes, stripped ARM64 kernel, and `meta-starship` Yocto path.
 - [docs/CONNECTIVITY.md](docs/CONNECTIVITY.md) — Infotainment-only iPhone connectivity (wired USB tethering + `usbmuxd` companion app, BLE ANCS/BAS/CTS, A2DP/AVRCP via PipeWire/WirePlumber, unified GNSS/location, and `iphone-sim` / iPhone Bench).
 - [docs/APP_MODEL.md](docs/APP_MODEL.md) — App containerization (`libcontainer` + `starship-spawner`), capability manifests, unified broker, audio focus handoff, and Widevine roadmap.
 - [docs/STARTUP_ARCHITECTURE.md](docs/STARTUP_ARCHITECTURE.md) — Embedded automotive hardware targets, power/wake supervisor, backup camera, and fast-boot checklist.
 - [docs/ProtoStar.MD](docs/ProtoStar.MD) — ProtoStar 1.0 serial protocol, `#![no_std]` MCU crate (`crates/protostar-types`), and adapter guide.
+- [firmware/protostar-vip/README.md](firmware/protostar-vip/README.md) — `#![no_std]` ProtoStar VIP MCU firmware crate (power/wake supervisor, CAN-to-VHAL decoder, hardware safety gate, and Cortex-M notes).
 
 ## Attach the host-side ProtoStar simulator
 
@@ -99,7 +102,7 @@ make local-protostar       # Cluster window + ProtoStar Bench
 make local-both-protostar  # Cluster + Infotainment windows + ProtoStar Bench
 ```
 
-The bench (`crates/protostar-bench`) connects the host-side adapter built on `protostar-types` to the cluster's `starship-vehicled` through a raw PTY (or a Unix chardev socket via `--connect-socket`). The Qt 6 cluster window and the Qt 6 bench subscribe to the same vehicle IPC socket, and with `--both` (`make local-both-protostar`, shown as **Both + Bench** in the bench header) the managed `starshipd both` session also launches infotainment so live telemetry, board feed updates, and cluster widgets can be exercised together. Changes to speed, engine RPM, driver door position, and driver lock status appear in both.
+The bench (`crates/protostar-bench`) connects the host-side adapter built on `protostar-types` to the cluster's `starship-vehicled` through a raw PTY (or a Unix chardev socket via `--connect-socket`). It advertises the upgraded 24-signal `sim.vhal` profile (preserving wire IDs `1..=4` from `sim_basic` and adding IDs `5..=24` for the VHAL property/area catalog) across 5 category tabs: **Drive** (speed, RPM, gear, fuel/EV battery), **Doors** (driver/passenger/rear doors, hood/trunk, locks), **Warnings** (turn signals, hazard, headlights), **Climate & Tires** (dual-zone HVAC setpoints, 4-corner tire pressures), and **Link & Faults** (periodic pause, source readiness, serial link, PTY attach/detach, frame fault injection). The Qt 6 cluster window and the Qt 6 bench subscribe to the same vehicle IPC socket, and with `--both` (`make local-both-protostar`, shown as **Both + Bench** in the bench header) the managed `starshipd both` session also launches infotainment so live telemetry, board feed updates, and cluster widgets can be exercised together.
 
 To run the Qt 6 bench by itself, start it with its standalone receiver:
 
@@ -108,7 +111,7 @@ cargo build --locked -p starship-vehicled -p protostar-bench
 cargo run --locked -p protostar-bench
 ```
 
-Set speed and RPM with their controls, and select the simulated driver door and lock positions. Each change emits a binary observation immediately when the source is ready. Speed and RPM refresh every 200 ms. Door position and lock status send on change and when the source becomes ready. Uncheck periodic speed to watch it go stale while RPM stays current. The source readiness and serial link switches exercise continuity loss and link timeout, and fault injection exercises frame rejection and recovery. Select a row in the wire monitor to inspect its captured COBS bytes. `HELLO` is sent by `starship-vehicled`. ProtoStar 1.0 reserves manifest command metadata for future vehicle commands.
+Use the 5 category tabs to adjust vehicle state. Each change emits a binary observation immediately when the source is ready; periodic telemetry refreshes every 200 ms, while event-driven signals (doors, locks, lights, gear, HVAC) send on change and when the source becomes ready. On **Link & Faults**, uncheck periodic speed to watch it go stale while RPM stays current, toggle source readiness and serial link to exercise continuity loss and link timeout, and inject faults to exercise frame rejection and recovery. Select a row in the wire monitor to inspect its captured COBS bytes, and view the live `sim.vhal` catalog in the **Adapter Manifest (sim.vhal)** tab. `HELLO` is sent by `starship-vehicled`. ProtoStar 1.0 reserves manifest command metadata for future vehicle commands.
 
 Use **Detach PTY** and **Attach PTY** to test a real terminal reopen in managed mode. To start the cluster receiver with the adapter absent, add `--start-detached` when launching `protostar-bench`. Use `--cluster` with `protostar-bench` to open the cluster window with prebuilt binaries, or `--both` to open both the cluster and infotainment windows together. The bench uses `.protostar/visualizer` by default (and still launches when invoked via `python3 scripts/protostar-sim.py serve --visualizer ...`). When pointing an existing cluster at this bench, pass `--vehicle-socket PATH` with an IPC socket that grants this Unix account read access and point the cluster at `.protostar/visualizer/device/adapter.tty`. For a container with a fixed device bind mount, use **Serial link up** to test recovery on the same PTY.
 

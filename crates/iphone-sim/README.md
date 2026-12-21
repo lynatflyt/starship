@@ -15,17 +15,17 @@ Modeled after Starship's ProtoStar bench (`protostar-bench`), `iphone-sim` is **
 
 ## Quick Start (Qt 6 iPhone Bench GUI)
 
-`make local-infotainment` and `make local-both` automatically point `starship-phoned` at `./.iphone-sim` by default, so you can start **iPhone Bench****iPhone Bench** and Infotainment in **either order**:
+`make local-infotainment` and `make local-both` automatically point `starship-phoned` at `./.iphone-sim` by default, so you can start **iPhone Bench** and Infotainment in **either order**:
 
 ```sh
 # Terminal 1
 make local-infotainment
 
-# Terminal 2 — opens the Qt 6 iPhone Bench GUI and — opens the Qt 6 iPhone Bench GUI and auto-connects
+# Terminal 2 — opens the Qt 6 iPhone Bench GUI and auto-connects
 make iphone-sim
 ```
 
-Or launch Infotainment + **iPhone Bench**Infotainment + **iPhone Bench** together in one command:
+Or launch Infotainment + **iPhone Bench** together in one command:
 
 ```sh
 make local-infotainment-iphone
@@ -43,12 +43,9 @@ To talk directly to your Linux host's real BlueZ / `usbmuxd` / `/dev/ttyACM0` in
 
 - **Live Telemetry Cards** for Phone & Battery (`BAS 0x2A19`), Bluetooth Audio (`AVRCP MediaPlayer1`), ANCS Alerts (`7905F431`), and GNSS Receiver (`NMEA 0183`).
 - **Interactive Simulator Controls**: plug/unplug iPhone, drag battery percentage & charging state, push ANCS alerts (including presets & a long BLE 20-byte ATT MTU fragmentation test), send Companion Map Handoffs to Starship Maps, toggle Face ID Auth Handoff (`Auto-Approve` / `Decline`), control AVRCP playback, and pause/stale/detach/jump GNSS coordinates.
-- **Wire Protocol Inspector**: live filterable table (`ANCS`, `BLE`, `AVRCP`, `usbmuxd`, `NMEA`) with Freeze toggle and raw hex / NMEA / JSON payload viewer.
+- **Wire Protocol Inspector**: live filterable table (`ANCS`, `BLE`, `AVRCP`, `usbmuxd`, `NET`, `NMEA`) with Freeze toggle and raw hex / NMEA / JSON payload viewer.
 - **Active Notifications & Endpoints**: live ANCS notification queue (automatically updates when Starship dismisses notifications via ANCS Control Point) and exported socket/PTY paths.
 
-## CLI Remote Control
-
-While either the GUI (`make iphone-sim`) or headless server (`make iphone-sim-headless`) is running, you can also drive it from the terminal via `<dir>/control.sock`:
 ## Toggling Real Internet / USB Tether
 
 Both local desktop and QEMU modes gate **real kernel routing and TCP/HTTPS packets** without touching your host machine's Wi-Fi/Ethernet and with zero mock code in `starship-phoned`:

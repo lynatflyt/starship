@@ -4,7 +4,10 @@ Reference architecture for Starship's **4-tier defense-in-depth** compute topolo
 
 Related docs:
 - [STARTUP_ARCHITECTURE.md](STARTUP_ARCHITECTURE.md) — Target hardware selection, power/wake sequencing, <200 ms backup camera, and fast-boot checklist.
+- [XEN_HYPERVISOR.md](XEN_HYPERVISOR.md) — Main Compute Unit Xen Type-1 ARM64 EL2 static partitioning, isolated read-only ADAS stub, and `test-xen-isolation.sh`.
+- [CLUSTER_HARDENING.md](CLUSTER_HARDENING.md) — Immutable read-only Cluster OS hardening, `starship-watchdog` bounded IPC probes, and minimal Yocto (`meta-starship`) path.
 - [ProtoStar.MD](ProtoStar.MD) — ProtoStar 1.0 COBS/CRC-16 serial protocol and `#![no_std]` MCU types.
+- [../firmware/protostar-vip/README.md](../firmware/protostar-vip/README.md) — `#![no_std]` ProtoStar VIP MCU firmware crate (power/wake supervisor, CAN-to-VHAL decoder, and hardware safety gate).
 - [APP_MODEL.md](APP_MODEL.md) — Infotainment `libcontainer` + `starship-spawner` sandboxing and `AppBroker` capability enforcement.
 - [CONNECTIVITY.md](CONNECTIVITY.md) — Infotainment-only `starship-phoned` (iPhone USB/BLE/A2DP/GNSS) isolation.
 
@@ -76,8 +79,8 @@ Starship intentionally models this hardware asymmetry in local QEMU development 
 
 | Domain | Target Silicon | QEMU Profile Default | Rationale |
 | :--- | :--- | :--- | :--- |
-| **Board 1 (Cluster)** | Radxa Zero 3E-class (RK3566, ~$20–$30, 1 GB RAM) | `1024 MB` RAM, `2` vCPUs, lightweight `virtio-gpu-gl` | Keeps cluster memory footprint, boot time, and attack surface provably small; avoids Vulkan/Venus hostmem overhead. |
-| **Board 2 (Main Unit)** | QCS6490 or RK3588 / RK3588S behind the radio | `4096 MB` RAM, `4` vCPUs, `virtio-gpu-gl` + Venus (`hostmem=256M`) | Headroom for rich Qt 6 Quick UI, maps/media, containerized apps, connectivity stack, and Xen DomU partitioning. |
+| **Board 1 (Cluster)** | Radxa Zero 3E-class (RK3566, ~$20–$30, 1 GB RAM) | `1024 MB` RAM, `2` vCPUs, `virtio-gpu-gl` + Venus (`blob=on,venus=on,hostmem=256M` when `/dev/udmabuf` is accessible; fallback `virtio-gpu-gl`), `gtk,gl=on,show-cursor=on` | Target hardware keeps cluster footprint, boot time, and attack surface small; QEMU dev enables Venus `hostmem=256M` on both VMs when available for hardware-accelerated GL/Vulkan rendering. |
+| **Board 2 (Main Unit)** | QCS6490 or RK3588 / RK3588S behind the radio | `4096 MB` RAM, `4` vCPUs, `virtio-gpu-gl` + Venus (`blob=on,venus=on,hostmem=256M` when `/dev/udmabuf` is accessible; fallback `virtio-gpu-gl`), `gtk,gl=on,show-cursor=on` | Headroom for rich Qt 6 Quick UI, maps/media, containerized apps, connectivity stack, and Xen DomU partitioning. |
 
 ---
 
@@ -85,7 +88,7 @@ Starship intentionally models this hardware asymmetry in local QEMU development 
 
 ### Tier 0: ProtoStar VIP MCU (Safety, Power & Bus Anchor)
 
-The **Vehicle Interface Processor (VIP)** is a dedicated microcontroller running `#![no_std]` Rust (`crates/protostar-types`) on **STM32** or **RP2350** silicon with zero dynamic allocation and zero OS attack surface.
+The **Vehicle Interface Processor (VIP)** is a dedicated microcontroller running `#![no_std]` Rust (`crates/protostar-types` and [`firmware/protostar-vip`](../firmware/protostar-vip/README.md)) on **STM32** or **RP2350** silicon with zero dynamic allocation and zero OS attack surface.
 
 - **~30 µA Always-On Wake & Power Boss:** Remains in `STOP2`/dormant sleep on constant 12 V (`B+`) while the main Linux boards sit at `0 mA`. Wakes on Body CAN activity (transceiver standby comparator) or dome-light GPIO, asserts `EN` on the 6–36 V automotive Buck-Boost supply to pre-boot both Linux boards while the driver enters, and sequences clean key-off power down ([STARTUP_ARCHITECTURE.md](STARTUP_ARCHITECTURE.md)).
 - **Canonical CAN Decoder (VHAL Property + Area Model):** Translates vehicle-specific CAN frames into normalized ProtoStar signals organized by **property + area** (e.g., global `vehicle.speed` / `engine.rpm`, per-area `doors.<area>.ajar` / `doors.<area>.locked`, future HVAC zones) over COBS + CRC-16/IBM-3740 serial framing ([ProtoStar.MD](ProtoStar.MD)).

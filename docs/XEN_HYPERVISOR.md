@@ -84,7 +84,7 @@ Automotive SBCs like the Radxa Dragon Q6A (QCS6490) or Rock 5B (RK3588) have a s
 ### 1. Storage Isolation (`virtio-blk` / Xen `xen-blkback`)
 - Dom0 owns the physical NVMe/eMMC controller and partitions it into separate raw volumes or LVM/file images:
   - `/var/lib/xen/images/starship-infotainment.img` (`access=rw`, read-only squashfs + user data overlay in production)
-  - `/var/lib/xen/images/starship-adas-stub.img` (`access=ro`, immutable rootfs for ADAS)
+  - `/var/lib/xen/images/starship-adas-stub.img` (`access=ro`, immutable rootfs for ADAS; `scripts/setup-xen-dev.sh` keeps `/` read-only in `/etc/fstab` and mounts volatile `tmpfs` at `/var/log` (`32m`, `nosuid,nodev,noexec`), `/tmp` (`32m`, `nosuid,nodev`), and `/run` (`16m`, `nosuid,nodev`) via OpenRC `localmount`, with `starship-adas-stub` declaring `need localmount` so `supervise-daemon` and `adas-heartbeat.sh` can write telemetry continuously)
 - Guests communicate over Xen grant-table ring buffers (`xen_blkfront` or Xen 4.17+ `specification=virtio` `virtio-blk`). Neither DomU can ever issue raw NVMe commands or read blocks belonging to the other domain.
 
 ### 2. Network Partitioning (`virtio-net` / Xen `xen-netback` + Dom0 Bridges)
@@ -142,10 +142,11 @@ This verifies:
 - `dom0_mem=512M,max:512M`, `dom0_max_vcpus=1`, `dom0_vcpus_pin`, `sched=null` in `deploy/xen/xen-boot.cfg`
 - `autoballoon="off"` in `deploy/xen/dom0/xl.conf`
 - `memory == maxmem`, strict 1:1 `cpus` pinning with **zero pCPU overlap** across Dom0, `infotainment`, and `adas-stub`, and `on_crash = "restart"` across all `deploy/xen/domains/*.cfg`
-- `adas-stub` has **zero WAN interfaces** and isolated read-only storage
+- `adas-stub` has **zero WAN interfaces**, isolated read-only storage (`access=ro`), volatile `tmpfs` mounts for `/var/log`, `/tmp`, and `/run` (with `localmount` enabled in OpenRC `boot` and `need localmount` in `starship-adas-stub`)
 - `bash -n` / `sh -n` syntax on all scripts & OpenRC services
 - Functional smoke test of `deploy/xen/adas-stub/adas-heartbeat.sh`
 - Dry-run command verification of `setup-xen-dev.sh` and `run-xen.sh`
+- Unit test of `check_stale_socket()` in `scripts/run-xen.sh` (unlinks stale Unix sockets, rejects regular files without deletion, and rejects active listening sockets)
 
 ### 3. Provision & Launch the ARM64 QEMU Xen Main Unit
 ```bash
