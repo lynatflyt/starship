@@ -2,6 +2,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -25,7 +26,22 @@ bool cluster_model_update(
     const char *rpm,
     const char *driver_lock
 );
-bool cluster_model_set_widget_active(ClusterModelHandle *handle, bool active);
+bool cluster_model_set_widget_idle(ClusterModelHandle *handle);
+bool cluster_model_set_widget_card(
+    ClusterModelHandle *handle,
+    const char *widget_id,
+    const char *card_kind,
+    const char *card_json
+);
+bool cluster_model_set_widget_frame(
+    ClusterModelHandle *handle,
+    const char *widget_id,
+    uint32_t width,
+    uint32_t height,
+    uint8_t format,
+    const unsigned char *data,
+    size_t data_len
+);
 int cluster_run_qt(
     int argc,
     char **argv,

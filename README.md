@@ -30,7 +30,7 @@ These images exercise the userspace startup architecture. The `deploy/` director
 The cluster visualizer (`starship-shell`, driven by `crates/starship-shell/qml/cluster.qml` and embedded **Allo Variable**) uses a light (`#ffffff`) 50/50 split layout inside the main display zone:
 
 - **Left 50% (Driver information)**: Houses the animated circular dial speedometer above the non-speed telemetry grid (engine RPM, driver door, driver lock, and source/feed status). Speed ticks and labels (`5` km/h steps starting from `0` at the bottom) rotate clockwise around the left-edge pivot and scroll cleanly across the clip bounds without a digital km/h readout; an acceleration/braking needle tilts upward during acceleration, downward during braking, and centers while stopped or cruising, dynamically shifting font weight (`wght`) along the arc toward the needle.
-- **Right 50% (`ClusterWidget` applet slot)**: Allocated by `starship-compositor` (`AppletRole::ClusterWidget`) underneath the shell; stays opaque white when idle and fades transparent (`STARSHIP_CLUSTER_WIDGET_STATE_SOCKET`) when a widget session presents frames.
+- **Right 50% (`ClusterWidget` slot)**: Rendered natively inside `starship-shell` with zero untrusted code on Cluster; stays opaque white when idle and fades smoothly (`STARSHIP_CLUSTER_WIDGET_STATE_SOCKET`) to display validated native cards (`NowPlaying`, `TurnByTurn`, `StatusCard`) or bounded pixel frame streams (`Rgba8888`/`Rgb888`/`Png`/`Jpeg`) tunneled from Infotainment.
 
 ## QEMU VMs & live binary push
 
@@ -71,7 +71,7 @@ For testing closer to production (real `/dev/ttyUSB0`, `virtio-gpu-gl` Venus/Zin
 
    `starshipd` only enables its `dev-reload` Unix socket when built with `--features dev-reload` (enabled in dev VMs and when pushing `starshipd`). Production release builds omit `dev-reload`.
 
-   API Examples is the default infotainment app. Its push installs both the radio/connectivity app and the dash widget. Binary pushes go to the running guest’s development overlay. To include the binaries, OpenRC services, and board-link settings in fresh boot images, run `make setup-dev-cluster` and `make setup-dev-infotainment`.
+   API Examples is the default infotainment app. Binary pushes go to the running guest’s development overlay. To include the binaries, OpenRC services, and board-link settings in fresh boot images, run `make setup-dev-cluster` and `make setup-dev-infotainment`.
 
    Each VM has a dedicated virtual point-to-point car Ethernet interface (`board0`, QEMU `-netdev dgram` on `127.0.0.1:19400` ↔ `127.0.0.1:19401`, configured by `starship-board-net` to `10.42.0.1/24` on `cluster` and `10.42.0.2/24` on `infotainment`). `starshipd` (`tcp://10.42.0.1:9401`) and `starship-vehicled` (`tcp://10.42.0.1:9402`) communicate directly over this link with no host relay scripts or SSH tunnels, so `make cluster`, `make infotainment`, and `make both` can start in any order and automatically reconnect across disconnects or VM reboots. Infotainment also gets a dedicated toggleable WAN NIC (`iphone_wan`, MAC `52:54:00:42:00:22`, `10.0.3.0/24`) separate from SSH (`mgmt0`, `52:54:00:42:00:12`) and `board0`.
 

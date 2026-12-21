@@ -2054,7 +2054,6 @@ dependencies = [
  "pkg-config",
  "serde",
  "serde_json",
- "sha2",
  "starship-common",
  "starship-protocol",
 ]
@@ -2140,7 +2139,6 @@ dependencies = [
  "oci-spec",
  "serde",
  "serde_json",
- "sha2",
  "starship-common",
  "starship-protocol",
  "tempfile",

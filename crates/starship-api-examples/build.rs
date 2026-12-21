@@ -47,9 +47,6 @@ fn main() {
         "cpp/examples_bridge.h",
         "cpp/examples_window.hpp",
         "cpp/examples_window.cpp",
-        "cpp/widget_bridge.h",
-        "cpp/widget_window.hpp",
-        "cpp/widget_window.cpp",
         "qml/api_examples.qml",
     ] {
         println!("cargo:rerun-if-changed={file}");
@@ -64,9 +61,7 @@ fn main() {
     let moc = find_moc();
 
     let moc_examples = out_dir.join("moc_examples_window.cpp");
-    let moc_widget = out_dir.join("moc_widget_window.cpp");
     run_moc(&moc, "cpp/examples_window.hpp", &moc_examples);
-    run_moc(&moc, "cpp/widget_window.hpp", &moc_widget);
 
     let mut build = cc::Build::new();
     build
@@ -85,8 +80,6 @@ fn main() {
     }
     build
         .file("cpp/examples_window.cpp")
-        .file("cpp/widget_window.cpp")
         .file(&moc_examples)
-        .file(&moc_widget)
         .compile("starship_api_examples_qt");
 }

@@ -7,8 +7,7 @@
     "/app/bin/starship-api-examples"
   ],
   "ui": {
-    "surface": "main_content",
-    "cluster_widget": "/app/bin/starship-example-widget"
+    "surface": "main_content"
   },
   "capabilities": [
     {
@@ -21,7 +20,7 @@
     },
     {
       "capability": "cluster.widget",
-      "reason": "Launches and streams the sandboxed companion cluster widget over the brokered widget_ipc channel."
+      "reason": "Pushes validated native cluster cards and bounded frame streams over the brokered widget_ipc channel."
     },
     {
       "capability": "vehicle.read:*",

@@ -1,6 +1,6 @@
 # Starship API Examples (`starship-api-examples`)
 
-Infotainment (`MainContent`) developer showcase demonstrating Starship's containerized app model, mandatory-reason capability manifests, and broker-mediated userland APIs, plus the companion sandboxed cluster widget binary (`starship-example-widget`).
+Infotainment (`MainContent`) developer showcase demonstrating Starship's containerized app model, mandatory-reason capability manifests, broker-mediated userland APIs, and **zero-untrusted-code Cluster Widgets** (Native Cards & Bounded Frame Streams).
 
 ## App Manifest (`manifest.json`)
 
@@ -15,9 +15,12 @@ Every containerized Starship app ships a `manifest.json` validated by `starshipd
    - Displays the app identity, active `RuntimeBackend` (`libcontainer` or `host-sandbox` fallback), lifecycle state, and declared capabilities + mandatory `reason` strings.
    - Demonstrates exclusive `AudioPlayback` lease acquisition (`media` and `navigation`), coordinated `FocusRevoking` checkpoint flushes (`AckRevoke` toggle + 500ms deadline behavior), `CapabilityRevoked`, and probing an undeclared `MediaCdm` (`drm.widevine`) capability.
 
-2. **Cluster Widget API (`cluster_widget` / `widget_ipc`)**
+2. **Cluster Widget API (`cluster_widget` / `widget_ipc`) — Zero Untrusted Code**
+   - Cluster never receives or executes ELF binaries from Infotainment.
    - When running under `starshipd`, requests `BrokerCapability::ClusterWidget` over `STARSHIP_BROKER_FD` and receives the host relay socket via `SCM_RIGHTS` (falling back to `STARSHIP_WIDGET_HOST_SOCKET` only in standalone preview mode).
-   - Sends `HostRequest::OpenSession` with the SHA-256 digest and size of `starship-example-widget`, receives `data_fd` (`SOCK_SEQPACKET`) and `upload_fd` (`SOCK_STREAM`), uploads on cache miss, and streams `DataChannel::NavData`, `DataChannel::Asset`, and `WidgetControlMsg::Heartbeat`.
+   - **Mode A (`StructuredCard`)**: Negotiates `WidgetPayloadMode::StructuredCard` and pushes validated `TurnByTurn`, `NowPlaying`, and `StatusCard` payloads rendered by trusted QML templates inside `starship-shell`.
+   - **Mode B (`FrameStream`)**: Negotiates `WidgetPayloadMode::FrameStream` (320×240 `Rgba8888`, 15 FPS cap), renders a procedural radar/route frame locally on Infotainment, and streams validated pixel frames over `board0` to `starship-shell`.
+   - Includes heartbeat lease controls (`Auto-HB` toggle) to demonstrate automatic fade-to-idle when a lease expires.
 
 3. **Vehicle Data API (`vehicle_data` / `vehicle_ipc`)**
    - When running under `starshipd`, requests `BrokerCapability::Vehicle` per query/subscription/command over `STARSHIP_BROKER_FD` and receives a broker-proxied socket via `SCM_RIGHTS` (filtered by the manifest's `vehicle.read:*` / `vehicle.command:*` grants; falling back to `STARSHIP_VEHICLE_LOCAL_SOCKET` in standalone mode).

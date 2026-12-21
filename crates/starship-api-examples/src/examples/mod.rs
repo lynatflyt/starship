@@ -213,18 +213,16 @@ mod tests {
             CommandStatus, Request as VehRequest, Response as VehResponse, State as VehState,
         },
         widget_ipc::{
-            checked_control_length, decode_control, encode_control, DataChannel, DataPacket,
-            HostEvent, HostRequest, WidgetControlMsg,
+            checked_board_frame_length, decode_card_frame, decode_control, decode_pixel_frame,
+            encode_board_frame, encode_control, BoardFrameKind, CardPayload, DenyReason,
+            HostEvent, HostRequest, WidgetPayloadMode,
         },
     };
     use std::{
         collections::BTreeMap,
         env, fs,
         io::{Read, Write},
-        os::{
-            fd::{AsRawFd, OwnedFd},
-            unix::net::UnixListener,
-        },
+        os::{fd::AsRawFd, unix::net::UnixListener},
         sync::Mutex,
         time::Duration,
     };
@@ -493,125 +491,119 @@ mod tests {
     }
 
     #[test]
-    fn cluster_widget_module_opens_uploads_streams_and_closes() {
+    fn cluster_widget_module_streams_native_cards_and_frames_zero_untrusted_code() {
         let _guard = ENV_LOCK.lock().unwrap();
         let dir = env::temp_dir().join(format!("api-examples-wgt-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
-        let fake_elf = dir.join("fake-widget");
-        fs::write(&fake_elf, b"\x7fELFmock_widget_payload").unwrap();
-
         let host_sock = dir.join("widget-host.sock");
         let listener = UnixListener::bind(&host_sock).unwrap();
 
-        let srv = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
+        fn read_frame(stream: &mut std::os::unix::net::UnixStream) -> (BoardFrameKind, Vec<u8>) {
             let mut hdr = [0u8; 4];
             stream.read_exact(&mut hdr).unwrap();
-            let len = checked_control_length(u32::from_be_bytes(hdr)).unwrap();
-            let mut body = vec![0u8; len];
+            let total = checked_board_frame_length(u32::from_be_bytes(hdr)).unwrap();
+            let mut body = vec![0u8; total];
             stream.read_exact(&mut body).unwrap();
-            let req: HostRequest = decode_control(&body).unwrap();
-            assert!(matches!(req, HostRequest::OpenSession { .. }));
-
-            let (host_data, app_data) = socketpair_seqpacket_std();
-            let (mut host_up, app_up) = std::os::unix::net::UnixStream::pair().unwrap();
-
-            let approved = encode_control(&HostEvent::Approved {
-                session_id: 7,
-                upload_needed: true,
-            })
-            .unwrap();
-            send_with_fds(
-                stream.as_raw_fd(),
-                &approved,
-                &[app_data.as_raw_fd(), app_up.as_raw_fd()],
-            )
-            .unwrap();
-            drop(app_data);
-            drop(app_up);
-
-            let mut uploaded = Vec::new();
-            host_up.read_to_end(&mut uploaded).unwrap();
-            assert_eq!(uploaded, b"\x7fELFmock_widget_payload");
-
-            let up_done = encode_control(&HostEvent::UploadComplete { session_id: 7 }).unwrap();
-            stream.write_all(&up_done).unwrap();
-
-            let loaded = DataPacket {
-                channel: DataChannel::Control,
-                flags: 0,
-                payload: serde_json::to_vec(&WidgetControlMsg::Loaded { abi_version: 1 }).unwrap(),
-            }
-            .encode()
-            .unwrap();
-            unsafe {
-                libc::send(
-                    host_data.as_raw_fd(),
-                    loaded.as_ptr() as *const _,
-                    loaded.len(),
-                    0,
-                );
-            }
-
-            let ready = DataPacket {
-                channel: DataChannel::Control,
-                flags: 0,
-                payload: serde_json::to_vec(&WidgetControlMsg::Ready).unwrap(),
-            }
-            .encode()
-            .unwrap();
-            unsafe {
-                libc::send(
-                    host_data.as_raw_fd(),
-                    ready.as_ptr() as *const _,
-                    ready.len(),
-                    0,
-                );
-            }
-
-            let presented = encode_control(&HostEvent::Presented { session_id: 7 }).unwrap();
-            stream.write_all(&presented).unwrap();
-
-            // Receive initial NavData + manual NavData + Asset
-            let mut pkt_buf = [0u8; 4096];
-            let mut got_nav = false;
-            let mut got_asset = false;
-            while !got_nav || !got_asset {
-                let n = unsafe {
-                    libc::recv(
-                        host_data.as_raw_fd(),
-                        pkt_buf.as_mut_ptr() as *mut _,
-                        pkt_buf.len(),
-                        0,
-                    )
-                };
-                assert!(n > 0);
-                let pkt = DataPacket::decode(&pkt_buf[..n as usize]).unwrap();
-                match pkt.channel {
-                    DataChannel::NavData => got_nav = true,
-                    DataChannel::Asset => got_asset = true,
-                    DataChannel::Control => {}
-                }
-            }
-
-            // Wait for CloseSession
-            let mut hdr2 = [0u8; 4];
-            stream.read_exact(&mut hdr2).unwrap();
-            let len2 = checked_control_length(u32::from_be_bytes(hdr2)).unwrap();
-            let mut body2 = vec![0u8; len2];
-            stream.read_exact(&mut body2).unwrap();
-            let close_req: HostRequest = decode_control(&body2).unwrap();
-            assert_eq!(close_req, HostRequest::CloseSession { session_id: 7 });
-        });
-
-        fn socketpair_seqpacket_std() -> (OwnedFd, OwnedFd) {
-            socketpair_seqpacket().unwrap()
+            let kind = BoardFrameKind::from_u8(body[0]).unwrap();
+            (kind, body[1..].to_vec())
         }
 
+        fn send_ev(stream: &mut std::os::unix::net::UnixStream, ev: &HostEvent) {
+            let ctrl = encode_control(ev).unwrap();
+            let frame = encode_board_frame(BoardFrameKind::Control, &ctrl[4..]).unwrap();
+            stream.write_all(&frame).unwrap();
+        }
+
+        let srv = std::thread::spawn(move || {
+            // Session 1: StructuredCard (initial TurnByTurn + NowPlaying + StatusCard + Close)
+            {
+                let (mut stream, _) = listener.accept().unwrap();
+                let (kind, body) = read_frame(&mut stream);
+                assert_eq!(kind, BoardFrameKind::Control);
+                let req: HostRequest = decode_control(&body).unwrap();
+                assert!(matches!(
+                    req,
+                    HostRequest::OpenSession {
+                        mode: WidgetPayloadMode::StructuredCard,
+                        ..
+                    }
+                ));
+                send_ev(
+                    &mut stream,
+                    &HostEvent::Approved {
+                        session_id: 7,
+                        mode: WidgetPayloadMode::StructuredCard,
+                    },
+                );
+
+                // Initial TurnByTurn card
+                let (k1, b1) = read_frame(&mut stream);
+                assert_eq!(k1, BoardFrameKind::CardPayload);
+                let (sid1, card1) = decode_card_frame(&b1).unwrap();
+                assert_eq!(sid1, 7);
+                assert!(matches!(card1, CardPayload::TurnByTurn { .. }));
+                send_ev(&mut stream, &HostEvent::Presented { session_id: 7 });
+
+                // NowPlaying + StatusCard + CloseSession
+                let mut got_np = false;
+                let mut got_status = false;
+                loop {
+                    let (k, b) = read_frame(&mut stream);
+                    match k {
+                        BoardFrameKind::CardPayload => {
+                            let (_, card) = decode_card_frame(&b).unwrap();
+                            match card {
+                                CardPayload::NowPlaying { .. } => got_np = true,
+                                CardPayload::StatusCard { .. } => got_status = true,
+                                _ => {}
+                            }
+                        }
+                        BoardFrameKind::Control => {
+                            let ctrl: HostRequest = decode_control(&b).unwrap();
+                            if matches!(ctrl, HostRequest::CloseSession { session_id: 7 }) {
+                                break;
+                            }
+                        }
+                        BoardFrameKind::FramePayload => panic!("unexpected pixel frame"),
+                    }
+                }
+                assert!(got_np && got_status);
+            }
+
+            // Session 2: FrameStream (initial procedural RGBA8888 frame + Close)
+            {
+                let (mut stream, _) = listener.accept().unwrap();
+                let (kind, body) = read_frame(&mut stream);
+                assert_eq!(kind, BoardFrameKind::Control);
+                let HostRequest::OpenSession { mode, .. } = decode_control(&body).unwrap() else {
+                    panic!("expected OpenSession");
+                };
+                assert!(matches!(mode, WidgetPayloadMode::FrameStream { .. }));
+                send_ev(&mut stream, &HostEvent::Approved { session_id: 8, mode });
+
+                let (k1, b1) = read_frame(&mut stream);
+                assert_eq!(k1, BoardFrameKind::FramePayload);
+                let (sid, frame) = decode_pixel_frame(&b1).unwrap();
+                assert_eq!(sid, 8);
+                assert_eq!(frame.width, 320);
+                assert_eq!(frame.height, 240);
+                send_ev(&mut stream, &HostEvent::Presented { session_id: 8 });
+
+                loop {
+                    let (k, b) = read_frame(&mut stream);
+                    if k == BoardFrameKind::Control {
+                        let ctrl: HostRequest = decode_control(&b).unwrap();
+                        if matches!(ctrl, HostRequest::CloseSession { session_id: 8 }) {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
         env::set_var("STARSHIP_WIDGET_HOST_SOCKET", &host_sock);
-        env::set_var("STARSHIP_EXAMPLE_WIDGET_BIN", &fake_elf);
         let engine = ExamplesEngine::with_broker_fd(None, None);
         engine
             .dispatch_json(r#"{"module":"cluster_widget","action":"spawn"}"#)
@@ -627,20 +619,37 @@ mod tests {
 
         engine
             .dispatch_json(
-                r##"{"module":"cluster_widget","action":"send_nav_data","title":"Test","maneuver":"Turn Left","subtitle":"Sub","distance_m":100,"heading_deg":270,"accent":"#34d399"}"##,
+                r#"{"module":"cluster_widget","action":"send_now_playing","title":"Starlight","artist":"Muse","album":"BHaR","progress_ms":15000,"duration_ms":240000,"playing":true}"#,
             )
             .unwrap();
         engine
-            .dispatch_json(r#"{"module":"cluster_widget","action":"send_asset","name":"tile.bin"}"#)
+            .dispatch_json(
+                r#"{"module":"cluster_widget","action":"send_status_card","title":"Battery","subtitle":"Ready","badge":"OK","items":[["SoC","82%"]]}"#,
+            )
             .unwrap();
         std::thread::sleep(Duration::from_millis(50));
         engine
             .dispatch_json(r#"{"module":"cluster_widget","action":"close"}"#)
             .unwrap();
 
+        // Now exercise Mode B FrameStream
+        engine
+            .dispatch_json(r#"{"module":"cluster_widget","action":"spawn_frame_stream"}"#)
+            .unwrap();
+        for _ in 0..100 {
+            if engine.widget.snapshot().presented {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(engine.widget.snapshot().presented);
+        assert!(engine.widget.snapshot().frames_sent >= 1);
+        engine
+            .dispatch_json(r#"{"module":"cluster_widget","action":"close"}"#)
+            .unwrap();
+
         srv.join().unwrap();
         env::remove_var("STARSHIP_WIDGET_HOST_SOCKET");
-        env::remove_var("STARSHIP_EXAMPLE_WIDGET_BIN");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -759,27 +768,24 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
-        let fake_elf = dir.join("fake-widget");
-        fs::write(&fake_elf, b"\x7fELFmock").unwrap();
-
         let host_sock = dir.join("widget-host.sock");
         let listener = UnixListener::bind(&host_sock).unwrap();
         let srv = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             let mut hdr = [0u8; 4];
             stream.read_exact(&mut hdr).unwrap();
-            let len = checked_control_length(u32::from_be_bytes(hdr)).unwrap();
+            let len = checked_board_frame_length(u32::from_be_bytes(hdr)).unwrap();
             let mut body = vec![0u8; len];
             stream.read_exact(&mut body).unwrap();
             let denied = encode_control(&HostEvent::Denied {
-                reason: starship_protocol::widget_ipc::DenyReason::ClusterUnavailable,
+                reason: DenyReason::ClusterUnavailable,
             })
             .unwrap();
-            stream.write_all(&denied).unwrap();
+            let frame = encode_board_frame(BoardFrameKind::Control, &denied[4..]).unwrap();
+            stream.write_all(&frame).unwrap();
         });
 
         env::set_var("STARSHIP_WIDGET_HOST_SOCKET", &host_sock);
-        env::set_var("STARSHIP_EXAMPLE_WIDGET_BIN", &fake_elf);
         let engine = ExamplesEngine::with_broker_fd(None, None);
         engine
             .dispatch_json(r#"{"module":"cluster_widget","action":"spawn"}"#)
@@ -798,7 +804,6 @@ mod tests {
 
         srv.join().unwrap();
         env::remove_var("STARSHIP_WIDGET_HOST_SOCKET");
-        env::remove_var("STARSHIP_EXAMPLE_WIDGET_BIN");
         let _ = fs::remove_dir_all(&dir);
     }
 

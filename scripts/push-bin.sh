@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.."
 
 BIN="${1:?Usage: $0 <binary-name> [cluster|infotainment]}"
 DEFAULT_VM_PROFILE=cluster
-if [[ "${BIN}" == starship-api-examples || "${BIN}" == starship-example-widget ]]; then
+if [[ "${BIN}" == starship-api-examples ]]; then
     DEFAULT_VM_PROFILE=infotainment
 fi
 VM_PROFILE="${2:-${STARSHIP_QEMU_PROFILE:-${DEFAULT_VM_PROFILE}}}"
@@ -42,7 +42,7 @@ if [ -f "${SSH_KEY}" ]; then
 fi
 
 case "${BIN}" in
-    starshipd|starship-compositor|starship-vehicled|starship-shell|starship-placeholder|starship-api-examples|starship-example-widget)
+    starshipd|starship-compositor|starship-vehicled|starship-shell|starship-placeholder|starship-api-examples)
         ;;
     *)
         echo "Unsupported Starship binary: ${BIN}" >&2
@@ -51,14 +51,7 @@ case "${BIN}" in
 esac
 
 INSTALL_BINS=("${BIN}")
-if [ "${BIN}" = "starship-api-examples" ]; then
-    INSTALL_BINS=(starship-example-widget "${BIN}")
-fi
-if [ "${BIN}" = "starship-example-widget" ]; then
-    CARGO_ARGS=(-p starship-api-examples --bin starship-example-widget)
-else
-    CARGO_ARGS=(-p "${BIN}")
-fi
+CARGO_ARGS=(-p "${BIN}")
 case "${PROFILE}" in
     debug)
         ;;
@@ -134,9 +127,7 @@ case "${BIN}" in
         restart_service starship-vehicled
         ;;
     *)
-        if [ "${BIN}" != "starship-example-widget" ]; then
-            STARSHIP_RUNTIME_DIR=/run/starship /usr/local/bin/starshipd dev-reload "${BIN}"
-        fi
+        STARSHIP_RUNTIME_DIR=/run/starship /usr/local/bin/starshipd dev-reload "${BIN}"
         ;;
 esac
 EOF

@@ -14,13 +14,11 @@ Rectangle {
     property var link: snap.link ? snap.link : ({})
     property var catalog: snap.catalog ? snap.catalog : ([])
 
-    // Editable NavData controls state
-    property string navTitle: "Starship Navigation"
-    property string navManeuver: "Turn Right onto Market St"
-    property string navSubtitle: "ClusterWidget Zero-Trust Demo"
+    // Editable ClusterWidget controls state
+    property string navInstruction: "Turn right onto Market St"
+    property string navStreet: "Market St"
+    property string navManeuverKey: "turn_right"
     property int navDistanceM: 250
-    property int navHeadingDeg: 90
-    property string navAccent: "#38bdf8"
     property int cabinTempTenths: 215
 
     function toneColor(tone) {
@@ -31,16 +29,14 @@ Rectangle {
         return "#94a3b8"
     }
 
-    function sendNavNow() {
+    function sendTurnByTurnNow() {
         examplesModel.dispatch({
             module: "cluster_widget",
-            action: "send_nav_data",
-            title: root.navTitle,
-            maneuver: root.navManeuver,
-            subtitle: root.navSubtitle,
-            distance_m: root.navDistanceM,
-            heading_deg: root.navHeadingDeg,
-            accent: root.navAccent
+            action: "send_turn_by_turn",
+            instruction: root.navInstruction,
+            distance_meters: root.navDistanceM,
+            street_name: root.navStreet,
+            maneuver: root.navManeuverKey
         })
     }
 
@@ -790,7 +786,7 @@ Rectangle {
                             spacing: 3
                             Text {
                                 width: parent.width
-                                text: "Cluster Widget API (widget_ipc)"
+                                text: "Cluster Widget API (Zero-Untrusted-Code widget_ipc)"
                                 color: "#e7edf4"
                                 font.pixelSize: 16
                                 font.bold: true
@@ -798,7 +794,7 @@ Rectangle {
                             }
                             Text {
                                 width: parent.width
-                                text: "Bundle: " + (w.bundle_status || "unknown") + " · SHA-256: " + (w.bundle_sha_short || "—") + " · Host: " + (w.host_socket || "—")
+                                text: "Mode: " + (w.mode_label || "Idle") + " · Host: " + (w.host_socket || "—")
                                 color: "#8ba0b5"
                                 font.pixelSize: 12
                                 elide: Text.ElideRight
@@ -830,7 +826,7 @@ Rectangle {
                                 Text {
                                     width: parent.width
                                     horizontalAlignment: Text.AlignHCenter
-                                    text: w.session_id ? ("Session #" + w.session_id + (w.upload_needed ? " · Uploaded" : " · Cache Hit")) : "No active dash session"
+                                    text: w.session_id ? ("Session #" + w.session_id + " · Zero ELF") : "No active dash session"
                                     color: "#7f93a8"
                                     font.pixelSize: 11
                                     elide: Text.ElideRight
@@ -846,13 +842,13 @@ Rectangle {
                     spacing: 8
 
                     Rectangle {
-                        width: 170
+                        width: 176
                         height: 40
                         radius: 8
                         color: spawnMouse.pressed ? "#1d73a3" : "#228be6"
                         Text {
                             anchors.centerIn: parent
-                            text: w.active ? "Respawn on Dash" : "Spawn Widget on Dash"
+                            text: "Mode A: Native Cards"
                             color: "#ffffff"
                             font.pixelSize: 13
                             font.bold: true
@@ -865,7 +861,26 @@ Rectangle {
                     }
 
                     Rectangle {
-                        width: 120
+                        width: 186
+                        height: 40
+                        radius: 8
+                        color: frameSpawnMouse.pressed ? "#0f766e" : "#0d9488"
+                        Text {
+                            anchors.centerIn: parent
+                            text: "Mode B: Frame Stream"
+                            color: "#ffffff"
+                            font.pixelSize: 13
+                            font.bold: true
+                        }
+                        MouseArea {
+                            id: frameSpawnMouse
+                            anchors.fill: parent
+                            onClicked: examplesModel.dispatch({ module: "cluster_widget", action: "spawn_frame_stream" })
+                        }
+                    }
+
+                    Rectangle {
+                        width: 116
                         height: 40
                         radius: 8
                         opacity: w.active ? 1.0 : 0.45
@@ -886,7 +901,7 @@ Rectangle {
                     }
 
                     Rectangle {
-                        width: 136
+                        width: 132
                         height: 40
                         radius: 8
                         opacity: w.active ? 1.0 : 0.45
@@ -930,32 +945,6 @@ Rectangle {
                             })
                         }
                     }
-
-                    Rectangle {
-                        width: 150
-                        height: 40
-                        radius: 8
-                        opacity: w.active ? 1.0 : 0.45
-                        color: "#1b2a3c"
-                        border.color: "#334b66"
-                        border.width: 1
-                        Text {
-                            anchors.centerIn: parent
-                            text: "Send Asset Chunk"
-                            color: "#d4e2f0"
-                            font.pixelSize: 12
-                            font.bold: true
-                        }
-                        MouseArea {
-                            enabled: !!w.active
-                            anchors.fill: parent
-                            onClicked: examplesModel.dispatch({
-                                module: "cluster_widget",
-                                action: "send_asset",
-                                name: "route_tiles_v1.bin"
-                            })
-                        }
-                    }
                 }
 
                 // Two-column Interactive Controls + Wire Log (stacks on narrow widths)
@@ -963,10 +952,10 @@ Rectangle {
                     width: parent.width
                     spacing: 12
 
-                    // NavData Live Streamer Card
+                    // Native Cards & Frame Stream Controls Card
                     Rectangle {
                         width: contentArea.narrowLayout ? parent.width : (parent.width - 12) * 0.52
-                        height: 292
+                        height: 306
                         radius: 10
                         color: "#141e29"
                         border.color: "#223142"
@@ -981,7 +970,7 @@ Rectangle {
                                 width: parent.width
                                 spacing: 8
                                 Text {
-                                    text: "DataChannel::NavData (Latest-Wins)"
+                                    text: "Validated Payloads (Cards & Frames)"
                                     color: "#e7edf4"
                                     font.pixelSize: 14
                                     font.bold: true
@@ -1014,7 +1003,7 @@ Rectangle {
                             }
 
                             Text {
-                                text: "Maneuver Presets"
+                                text: "Mode A · Turn-by-Turn Card Presets"
                                 color: "#8ba0b5"
                                 font.pixelSize: 11
                             }
@@ -1024,18 +1013,18 @@ Rectangle {
                                 spacing: 6
                                 Repeater {
                                     model: [
-                                        { label: "Turn Right", maneuver: "Turn Right onto Market St", deg: 90, dist: 250 },
-                                        { label: "Merge Left", maneuver: "Keep Left onto I-280 N", deg: 315, dist: 450 },
-                                        { label: "Straight", maneuver: "Continue on Skyline Blvd", deg: 0, dist: 900 },
-                                        { label: "Arrived", maneuver: "Destination on Right", deg: 45, dist: 20 }
+                                        { label: "Turn Right", instruction: "Turn right onto Market St", street: "Market St", key: "turn_right", dist: 250 },
+                                        { label: "Merge Left", instruction: "Keep left onto I-280 N", street: "I-280 North", key: "merge_left", dist: 450 },
+                                        { label: "Straight", instruction: "Continue on Skyline Blvd", street: "Skyline Blvd", key: "straight", dist: 900 },
+                                        { label: "Arrived", instruction: "Destination on right", street: "1 Ferry Plaza", key: "arrive", dist: 20 }
                                     ]
                                     delegate: Rectangle {
                                         required property var modelData
                                         width: (parent.width - 18) / 4
                                         height: 30
                                         radius: 6
-                                        color: root.navManeuver === modelData.maneuver ? "#1d354d" : "#192432"
-                                        border.color: root.navManeuver === modelData.maneuver ? "#38bdf8" : "#2b3d52"
+                                        color: root.navInstruction === modelData.instruction ? "#1d354d" : "#192432"
+                                        border.color: root.navInstruction === modelData.instruction ? "#38bdf8" : "#2b3d52"
                                         border.width: 1
                                         Text {
                                             anchors.centerIn: parent
@@ -1046,98 +1035,114 @@ Rectangle {
                                         MouseArea {
                                             anchors.fill: parent
                                             onClicked: {
-                                                root.navManeuver = modelData.maneuver
-                                                root.navHeadingDeg = modelData.deg
+                                                root.navInstruction = modelData.instruction
+                                                root.navStreet = modelData.street
+                                                root.navManeuverKey = modelData.key
                                                 root.navDistanceM = modelData.dist
-                                                if (w.active) root.sendNavNow()
+                                                if (w.active) root.sendTurnByTurnNow()
                                             }
                                         }
                                     }
                                 }
                             }
 
-                            Row {
+                            Text {
+                                text: "Mode A · NowPlaying & StatusCard · Mode B · Frame"
+                                color: "#8ba0b5"
+                                font.pixelSize: 11
+                            }
+
+                            Flow {
                                 width: parent.width
-                                spacing: 10
-                                Column {
-                                    width: Math.max(244, (parent.width - 10) * 0.60)
-                                    spacing: 4
+                                spacing: 6
+
+                                Rectangle {
+                                    width: (parent.width - 12) / 3
+                                    height: 34
+                                    radius: 6
+                                    opacity: w.active ? 1.0 : 0.45
+                                    color: "#1b3a54"
+                                    border.color: "#38bdf8"
+                                    border.width: 1
                                     Text {
-                                        width: parent.width
-                                        text: "Heading: " + root.navHeadingDeg + "° · Distance: " + root.navDistanceM + " m"
-                                        color: "#8ba0b5"
+                                        anchors.centerIn: parent
+                                        text: "Send NowPlaying"
+                                        color: "#e0f2fe"
                                         font.pixelSize: 11
-                                        elide: Text.ElideRight
+                                        font.bold: true
                                     }
-                                    Row {
-                                        spacing: 6
-                                        Repeater {
-                                            model: [
-                                                { label: "-50m", delta: -50 },
-                                                { label: "+50m", delta: 50 },
-                                                { label: "⟲ 45°", rot: -45 },
-                                                { label: "⟳ 45°", rot: 45 }
-                                            ]
-                                            delegate: Rectangle {
-                                                required property var modelData
-                                                width: 56
-                                                height: 30
-                                                radius: 6
-                                                color: "#192432"
-                                                border.color: "#2b3d52"
-                                                border.width: 1
-                                                Text {
-                                                    anchors.centerIn: parent
-                                                    text: modelData.label
-                                                    color: "#dce6f0"
-                                                    font.pixelSize: 11
-                                                }
-                                                MouseArea {
-                                                    anchors.fill: parent
-                                                    onClicked: {
-                                                        if (modelData.delta !== undefined) {
-                                                            root.navDistanceM = Math.max(0, root.navDistanceM + modelData.delta)
-                                                        }
-                                                        if (modelData.rot !== undefined) {
-                                                            root.navHeadingDeg = (root.navHeadingDeg + modelData.rot + 360) % 360
-                                                        }
-                                                        if (w.active) root.sendNavNow()
-                                                    }
-                                                }
-                                            }
-                                        }
+                                    MouseArea {
+                                        enabled: !!w.active
+                                        anchors.fill: parent
+                                        onClicked: examplesModel.dispatch({
+                                            module: "cluster_widget",
+                                            action: "send_now_playing",
+                                            title: "Midnight City",
+                                            artist: "M83",
+                                            album: "Hurry Up, We're Dreaming",
+                                            progress_ms: 84000,
+                                            duration_ms: 243000,
+                                            playing: true
+                                        })
                                     }
                                 }
 
-                                Column {
-                                    width: Math.max(140, parent.width - 254)
-                                    spacing: 4
+                                Rectangle {
+                                    width: (parent.width - 12) / 3
+                                    height: 34
+                                    radius: 6
+                                    opacity: w.active ? 1.0 : 0.45
+                                    color: "#14342b"
+                                    border.color: "#34d399"
+                                    border.width: 1
                                     Text {
-                                        text: "Dash Accent"
-                                        color: "#8ba0b5"
+                                        anchors.centerIn: parent
+                                        text: "Send StatusCard"
+                                        color: "#d1fae5"
                                         font.pixelSize: 11
+                                        font.bold: true
                                     }
-                                    Row {
-                                        spacing: 6
-                                        Repeater {
-                                            model: ["#38bdf8", "#34d399", "#fbbf24", "#f472b6"]
-                                            delegate: Rectangle {
-                                                required property string modelData
-                                                width: 28
-                                                height: 28
-                                                radius: 14
-                                                color: modelData
-                                                border.color: root.navAccent === modelData ? "#ffffff" : "#0e151d"
-                                                border.width: root.navAccent === modelData ? 3 : 1
-                                                MouseArea {
-                                                    anchors.fill: parent
-                                                    onClicked: {
-                                                        root.navAccent = modelData
-                                                        if (w.active) root.sendNavNow()
-                                                    }
-                                                }
-                                            }
-                                        }
+                                    MouseArea {
+                                        enabled: !!w.active
+                                        anchors.fill: parent
+                                        onClicked: examplesModel.dispatch({
+                                            module: "cluster_widget",
+                                            action: "send_status_card",
+                                            title: "DC Fast Charging",
+                                            subtitle: "Supercharger Bay 4 · Preconditioned",
+                                            badge: "142 kW",
+                                            items: [
+                                                ["State of Charge", "74%"],
+                                                ["Target Limit", "80%"],
+                                                ["Remaining", "8 min"],
+                                                ["Pack Temp", "38 °C"]
+                                            ]
+                                        })
+                                    }
+                                }
+
+                                Rectangle {
+                                    width: (parent.width - 12) / 3
+                                    height: 34
+                                    radius: 6
+                                    opacity: w.active ? 1.0 : 0.45
+                                    color: "#13313a"
+                                    border.color: "#2dd4bf"
+                                    border.width: 1
+                                    Text {
+                                        anchors.centerIn: parent
+                                        text: "Send Radar Frame"
+                                        color: "#ccfbf1"
+                                        font.pixelSize: 11
+                                        font.bold: true
+                                    }
+                                    MouseArea {
+                                        enabled: !!w.active
+                                        anchors.fill: parent
+                                        onClicked: examplesModel.dispatch({
+                                            module: "cluster_widget",
+                                            action: "send_sample_frame"
+                                        })
                                     }
                                 }
                             }
@@ -1153,7 +1158,7 @@ Rectangle {
                                     anchors.fill: parent
                                     anchors.margins: 8
                                     verticalAlignment: Text.AlignVCenter
-                                    text: "Payload: \"" + root.navManeuver + "\" (" + root.navDistanceM + " m)"
+                                    text: "TBT Preview: \"" + root.navInstruction + "\" (" + root.navDistanceM + " m)"
                                     color: "#b7c7d8"
                                     font.pixelSize: 12
                                     elide: Text.ElideRight
@@ -1164,7 +1169,7 @@ Rectangle {
                                 width: parent.width
                                 spacing: 10
                                 Rectangle {
-                                    width: 136
+                                    width: 140
                                     height: 34
                                     radius: 8
                                     opacity: w.active ? 1.0 : 0.45
@@ -1173,7 +1178,7 @@ Rectangle {
                                     border.width: 1
                                     Text {
                                         anchors.centerIn: parent
-                                        text: "Send NavData"
+                                        text: "Send TurnByTurn"
                                         color: "#e0f2fe"
                                         font.pixelSize: 12
                                         font.bold: true
@@ -1181,13 +1186,13 @@ Rectangle {
                                     MouseArea {
                                         enabled: !!w.active
                                         anchors.fill: parent
-                                        onClicked: root.sendNavNow()
+                                        onClicked: root.sendTurnByTurnNow()
                                     }
                                 }
                                 Text {
-                                    width: parent.width - 146
+                                    width: parent.width - 150
                                     anchors.verticalCenter: parent.verticalCenter
-                                    text: "Sent: " + (w.nav_sent || 0) + " nav · " + (w.asset_sent || 0) + " assets · HB #" + (w.heartbeat_seq || 0)
+                                    text: "Sent: " + (w.cards_sent || 0) + " cards · " + (w.frames_sent || 0) + " frames · HB #" + (w.heartbeat_seq || 0)
                                     color: "#8ba0b5"
                                     font.pixelSize: 12
                                     elide: Text.ElideRight
@@ -1199,7 +1204,7 @@ Rectangle {
                     // Diagnostics & Wire Log Card
                     Rectangle {
                         width: contentArea.narrowLayout ? parent.width : (parent.width - 12) * 0.48
-                        height: 292
+                        height: 306
                         radius: 10
                         color: "#141e29"
                         border.color: "#223142"
@@ -1244,13 +1249,8 @@ Rectangle {
                                 width: parent.width
                                 spacing: 12
                                 Text {
-                                    text: "Guest Loaded: " + (w.guest_loaded ? ("Yes (ABI " + w.guest_abi + ")") : "No")
-                                    color: w.guest_loaded ? "#34d399" : "#7f93a8"
-                                    font.pixelSize: 12
-                                }
-                                Text {
-                                    text: "Guest Ready: " + (w.guest_ready ? "Yes" : "No")
-                                    color: w.guest_ready ? "#34d399" : "#7f93a8"
+                                    text: "Cluster Exec: Zero ELF"
+                                    color: "#34d399"
                                     font.pixelSize: 12
                                 }
                                 Text {
@@ -1262,7 +1262,7 @@ Rectangle {
 
                             Rectangle {
                                 width: parent.width
-                                height: 204
+                                height: 218
                                 radius: 8
                                 color: "#0c1219"
                                 border.color: "#1e2c3b"

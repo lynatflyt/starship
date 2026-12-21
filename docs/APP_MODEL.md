@@ -6,11 +6,11 @@ Reference architecture for running third-party and first-party infotainment apps
 
 ## 1. Goals & Why Containers (Beyond UNIX UIDs)
 
-Current static applets isolate sockets via dedicated UIDs/GIDs (`crates/starshipd/src/identity.rs`), while ephemeral cluster widgets already use a zero-trust `memfd` + FD-only sandbox (`crates/starshipd/src/widget.rs`). Moving general infotainment apps (navigation, music, podcasts, video, third-party apps) into containers solves five gaps that bare UIDs cannot:
+Current static applets isolate sockets via dedicated UIDs/GIDs (`crates/starshipd/src/identity.rs`), while cluster widgets operate under a **zero-untrusted-code** boundary (`crates/starshipd/src/widget.rs`) where the Cluster board never receives or executes foreign ELF binaries from Infotainment. Moving general infotainment apps (navigation, music, podcasts, video, third-party apps) into containers solves five gaps that bare UIDs cannot:
 
 1. **Filesystem & ABI decoupling:** Apps cannot read host `/proc`, `/sys`, `/tmp`, or host rootfs files, and run against a versioned runtime ABI independent of the host OS.
 2. **Network isolation:** Apps default to `CLONE_NEWNET` (`none`); network-enabled apps are prevented from probing internal board links (`10.42.0.0/24` cluster Ethernet).
-3. **Resource containment:** `cgroups v2` enforces hard `memory.max`, `pids.max`, and foreground/background `cpu.weight`, paired with `starshipd`'s `/proc/<pid>/fdinfo` `GpuWatchdog`.
+3. **Resource containment:** `cgroups v2` enforces hard `memory.max`, `pids.max`, and foreground/background `cpu.weight` on Infotainment app containers.
 4. **Reduced kernel/device surface:** Strict `seccomp-bpf`, `PR_SET_NO_NEW_PRIVS`, empty Linux capability sets, and minimal `/dev` (no raw `/dev/dri/card*`, `/dev/snd/*`, or `/dev/ttyUSB*`).
 5. **Dynamic multi-app identity:** Scales cleanly beyond static hardcoded UIDs to arbitrary installed apps (`app_id`), each with private persistent `/data` storage and revocable runtime leases.
 
@@ -53,7 +53,7 @@ To keep cold boot fast on the host while supporting Qt 6, Mesa, and Chrome-deriv
 - **Shared App Runtime (`runtime.erofs`):** Built as a **glibc** read-only image mounted at `/usr` (with `/lib` and `/lib64` symlinks) inside every app container.
   - Contains `glibc`, `libstdc++`, `Qt 6`, `Mesa` (Panthor/Turnip Vulkan/EGL), media codecs, and Chromium CDM host libraries—letting Chrome's `libwidevinecdm.so` run natively inside containers without musl shims while sharing page cache across all running apps.
 - **Per-App Layout on Target:**
-  - `/var/lib/starship/apps/<app_id>/app.erofs` -> mounted read-only at `/app` (binaries, QML, assets, optional `cluster_widget` ELF).
+  - `/var/lib/starship/apps/<app_id>/app.erofs` -> mounted read-only at `/app` (binaries, QML, assets).
   - `/var/lib/starship/apps/<app_id>/manifest.json` -> verified at install time; never writable by the app.
   - `/var/lib/starship/data/<app_id>/` -> bind-mounted read-write (`nosuid,nodev`) at `/data` with per-app quota.
 - **Container Mounts & Devices:**
@@ -76,8 +76,7 @@ Every app declares its entrypoint, resource limits, and requested capabilities i
   "version": "0.1.0",
   "entrypoint": ["/app/bin/starship-music"],
   "ui": {
-    "surface": "main_content",
-    "cluster_widget": "/app/bin/music-cluster-widget"
+    "surface": "main_content"
   },
   "capabilities": [
     {
@@ -178,7 +177,7 @@ Apps can remain running in a background cgroup (`cpu_weight_bg`) when another ap
 
 - **App -> Broker (`BrokerRequest`)**:
   - `OpenVehicle` -> Broker verifies `vehicle.read:*` / `vehicle.command:*` manifest grants, opens a scoped `socketpair` to `starship-vehicled` bound to `app_id`, and returns the FD via `SCM_RIGHTS` (reusing `vehicle_ipc` wire framing).
-  - `OpenClusterWidget { widget_id, bundle_sha256, bundle_size, arch }` -> Reuses `widget_ipc` approval & cluster tunneling (`widget-host` -> cluster `memfd` sandbox), handing `data_fd` + `upload_fd` over `SCM_RIGHTS`.
+  - `OpenClusterWidget` (broker grants `BrokerCapability::ClusterWidget` FD) -> Reuses `widget_ipc` session negotiation (`widget-host` -> `board0` -> Cluster `widget-board` receiver) with zero ELF upload; apps negotiate `WidgetPayloadMode::StructuredCard` or `WidgetPayloadMode::FrameStream` and push validated cards/frames directly from their Infotainment sandbox.
   - `RequestAudioFocus { role: Media | Navigation | Alert }` -> Arbitrates active audio lease and returns a scoped audio stream FD on grant.
   - `OpenMediaCdm { system: Widevine }` *(future)* -> Connects/launches an isolated CDM sub-sandbox and returns the scoped CDM IPC FD.
   - `AckRevoke { lease_id }` -> Acknowledges focus/lease teardown after state flush.
@@ -191,7 +190,22 @@ Apps can remain running in a background cgroup (`cpu_weight_bg`) when another ap
 
 ---
 
-## 7. Widevine CDM Integration Preview
+## 7. Zero-Untrusted-Code Cluster Widgets (`widget_ipc`)
+
+The Cluster board is safety-adjacent and **never receives, caches, or executes untrusted ELF binaries** from Infotainment (`memfd_create` / `fexecve` / foreign child spawning are completely absent from Cluster `starshipd`). Instead, Infotainment apps execute all widget logic inside their own sandboxed container and push **validated, bounded data payloads** over `board0` (`WIDGET_BOARD_SOCKET`) in one of two negotiated modes:
+
+1. **Mode A — Structured Native Cards (`WidgetPayloadMode::StructuredCard`)**:
+   - Infotainment sends typed `CardPayload` updates (`NowPlaying`, `TurnByTurn`, `StatusCard`) with strict character length, item count, and control-character validation.
+   - Cluster `starshipd` independently re-validates every payload, enforces update rate limits and a liveness lease timeout, and forwards trusted `ClusterPresentation::Card` updates over `STARSHIP_CLUSTER_WIDGET_STATE_SOCKET` to `starship-shell`, which renders them using built-in trusted QML templates in the Right-50% slot.
+2. **Mode B — Bounded Frame Stream (`WidgetPayloadMode::FrameStream`)**:
+   - For rich custom visuals (such as Maps radar/navigation views), Infotainment renders frames on its own GPU and streams bounded `FramePayload` pixels (`Rgba8888`, `Rgb888`, `Png`, or `Jpeg`) capped at `<= 1024×1024`, hard raw/compressed byte caps (`4 MiB` raw / `512 KiB` compressed), magic-header verification, and FPS throttling (`<= 30 FPS`).
+   - Cluster `starshipd` validates every frame against the negotiated bounds and rate limiter before publishing `ClusterPresentation::Frame` (latest-wins) to `starship-shell`, which displays it via a trusted `QQuickImageProvider` (`image://clusterwidget/...`) without executing a single byte of foreign code.
+3. **Fail-Safe Fade-to-Idle & Reconnects**:
+   - If an Infotainment app closes its session, stalls past the lease timeout, violates payload/rate limits, or Infotainment reboots/disconnects, Cluster `starshipd` immediately publishes `ClusterPresentation::Idle`, fading the Right-50% slot cleanly back to opaque white without disrupting the Left-50% speedometer or requiring a Cluster restart.
+
+---
+
+## 8. Widevine CDM Integration Preview
 
 Because `runtime.erofs` provides a glibc runtime layer, Chrome-extracted `libwidevinecdm.so` (using Chromium's `content_decryption_module.h` host ABI) can run without musl compatibility hacks. When we implement Widevine:
 
@@ -199,7 +213,7 @@ Because `runtime.erofs` provides a glibc runtime layer, Chrome-extracted `libwid
 
 ---
 
-## 8. Implementation Roadmap & Showcase Milestone
+## 9. Implementation Roadmap & Showcase Milestone
 
 1. **Toolchain & build prep:** Raise workspace `rust-version` to `1.85` in `Cargo.toml` and add `libseccomp` / `libseccomp-dev` to `scripts/build-alpine-musl.sh`.
 2. **Protocol & manifest crate types:** Define `AppManifest` (with mandatory capability `reason` validation) and `BrokerRequest`/`BrokerEvent` in `starship-protocol`.

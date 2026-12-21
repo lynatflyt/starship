@@ -2,6 +2,10 @@ use starship_protocol::{
     protostar::{Reading, WriteMode},
     vehicle_ipc::{checked_length, decode, encode, Request, Response, State, LOCAL_SOCKET},
     vehicle_signals::{ChassisSignal, EngineSignal, SecuritySignal, VehicleSignal, VehicleValue},
+    widget_ipc::{
+        checked_presentation_length, decode_presentation_body, CardPayload, ClusterPresentation,
+        FramePayload,
+    },
 };
 use std::{
     env,
@@ -43,7 +47,22 @@ extern "C" {
         rpm: *const c_char,
         driver_lock: *const c_char,
     ) -> bool;
-    fn cluster_model_set_widget_active(handle: *mut ClusterModelHandle, active: bool) -> bool;
+    fn cluster_model_set_widget_idle(handle: *mut ClusterModelHandle) -> bool;
+    fn cluster_model_set_widget_card(
+        handle: *mut ClusterModelHandle,
+        widget_id: *const c_char,
+        card_kind: *const c_char,
+        card_json: *const c_char,
+    ) -> bool;
+    fn cluster_model_set_widget_frame(
+        handle: *mut ClusterModelHandle,
+        widget_id: *const c_char,
+        width: u32,
+        height: u32,
+        format: u8,
+        data: *const u8,
+        data_len: usize,
+    ) -> bool;
     fn cluster_run_qt(
         argc: c_int,
         argv: *mut *mut c_char,
@@ -99,8 +118,40 @@ impl ModelBridge {
         }
     }
 
-    fn set_widget_active(&self, active: bool) -> bool {
-        unsafe { cluster_model_set_widget_active(self.ptr, active) }
+    fn set_widget_idle(&self) -> bool {
+        unsafe { cluster_model_set_widget_idle(self.ptr) }
+    }
+
+    fn set_widget_card(&self, widget_id: &str, card: &CardPayload) -> bool {
+        let Ok(json) = card.to_json_string() else {
+            return true;
+        };
+        let c_id = to_cstring(widget_id);
+        let c_kind = to_cstring(card.kind_name());
+        let c_json = to_cstring(&json);
+        unsafe {
+            cluster_model_set_widget_card(
+                self.ptr,
+                c_id.as_ptr(),
+                c_kind.as_ptr(),
+                c_json.as_ptr(),
+            )
+        }
+    }
+
+    fn set_widget_frame(&self, widget_id: &str, frame: &FramePayload) -> bool {
+        let c_id = to_cstring(widget_id);
+        unsafe {
+            cluster_model_set_widget_frame(
+                self.ptr,
+                c_id.as_ptr(),
+                frame.width,
+                frame.height,
+                frame.format.to_u8(),
+                frame.data.as_ptr(),
+                frame.data.len(),
+            )
+        }
     }
 
     fn run_qt(&self) -> i32 {
@@ -319,29 +370,46 @@ fn follow_vehicle(path: &Path, bridge: Arc<ModelBridge>, trace: bool) {
     }
 }
 
-fn follow_widget_visibility(path: &Path, bridge: Arc<ModelBridge>) {
-    let mut current = false;
+fn read_presentation_update(stream: &mut UnixStream) -> io::Result<ClusterPresentation> {
+    let mut hdr = [0u8; 4];
+    stream.read_exact(&mut hdr)?;
+    let len = checked_presentation_length(u32::from_be_bytes(hdr))?;
+    let mut body = vec![0u8; len];
+    stream.read_exact(&mut body)?;
+    decode_presentation_body(&body)
+}
+
+fn follow_widget_presentation(path: &Path, bridge: Arc<ModelBridge>) {
+    let mut active = false;
     loop {
         if let Ok(mut stream) = UnixStream::connect(path) {
-            let mut byte = [0u8; 1];
             loop {
-                match stream.read_exact(&mut byte) {
-                    Ok(()) => {
-                        let active = byte[0] == b'1';
-                        if active != current {
-                            current = active;
-                            if !bridge.set_widget_active(active) {
-                                return;
-                            }
+                match read_presentation_update(&mut stream) {
+                    Ok(ClusterPresentation::Idle) => {
+                        active = false;
+                        if !bridge.set_widget_idle() {
+                            return;
+                        }
+                    }
+                    Ok(ClusterPresentation::Card { widget_id, card }) => {
+                        active = true;
+                        if !bridge.set_widget_card(&widget_id, &card) {
+                            return;
+                        }
+                    }
+                    Ok(ClusterPresentation::Frame { widget_id, frame }) => {
+                        active = true;
+                        if !bridge.set_widget_frame(&widget_id, &frame) {
+                            return;
                         }
                     }
                     Err(_) => break,
                 }
             }
         }
-        if current {
-            current = false;
-            if !bridge.set_widget_active(false) {
+        if active {
+            active = false;
+            if !bridge.set_widget_idle() {
                 return;
             }
         }
@@ -367,7 +435,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if let Some(widget_state_socket) = env::var_os(WIDGET_STATE_SOCKET_ENV).map(PathBuf::from) {
         let thread_bridge = Arc::clone(&bridge);
-        thread::spawn(move || follow_widget_visibility(&widget_state_socket, thread_bridge));
+        thread::spawn(move || follow_widget_presentation(&widget_state_socket, thread_bridge));
     }
     let code = bridge.run_qt();
     if code != 0 {
