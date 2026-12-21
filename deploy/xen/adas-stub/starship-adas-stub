@@ -18,6 +18,10 @@ depend() {
 }
 
 start_pre() {
+    # Ensure /var/log is writable on immutable read-only ADAS rootfs
+    if [ ! -w /var/log ]; then
+        mount -t tmpfs -o rw,nosuid,nodev,noexec,mode=0755,size=32m tmpfs /var/log 2>/dev/null || true
+    fi
     if [ -n "${ADAS_HEARTBEAT_IPC_HOST:-}" ]; then
         command_args="${command_args} --ipc-host ${ADAS_HEARTBEAT_IPC_HOST} --ipc-port ${ADAS_HEARTBEAT_IPC_PORT:-9450}"
     fi

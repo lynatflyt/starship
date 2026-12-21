@@ -155,12 +155,12 @@ fi
 check_stale_socket() {
     local sock="$1"
     python3 - "$sock" <<'PY'
-import errno, os, socket, sys
+import errno, os, socket, stat, sys
 
 path = sys.argv[1]
 if not os.path.lexists(path):
     sys.exit(0)
-if not os.path.stat.S_ISSOCK(os.lstat(path).st_mode):
+if not stat.S_ISSOCK(os.lstat(path).st_mode):
     sys.exit(f"Refusing to overwrite non-socket path: {path}")
 with socket.socket(socket.AF_UNIX) as probe:
     probe.settimeout(0.5)

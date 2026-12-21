@@ -366,6 +366,93 @@ echo "${RUN_DRY_OUT}" | grep -q -- '-display none' \
     || fail "run-xen.sh --dry-run --headless missing -display none"
 pass "run-xen.sh --dry-run --headless --connect-cluster generated valid QEMU ARM64 command"
 
+# ------------------------------------------------------------------------------
+# 5b. Verify read-only ADAS guest mounts writable tmpfs for /var/log, /tmp, /run
+# ------------------------------------------------------------------------------
+python3 - <<'PY'
+import re, sys
+
+with open("deploy/xen/domains/adas-stub.cfg", "r", encoding="utf-8") as f:
+    adas_cfg_txt = f.read()
+if "access=ro" not in adas_cfg_txt:
+    sys.exit("deploy/xen/domains/adas-stub.cfg must keep immutable read-only disk (access=ro)")
+
+with open("scripts/setup-xen-dev.sh", "r", encoding="utf-8") as f:
+    setup_txt = f.read()
+
+m_adas_prov = re.search(r"cat > \"\$\{WORK_DIR\}/provision-adas\.sh\" <<'EOF'(.*?)^EOF$", setup_txt, re.S | re.M)
+if not m_adas_prov:
+    sys.exit("Could not locate provision-adas.sh block in scripts/setup-xen-dev.sh")
+prov_body = m_adas_prov.group(1)
+
+for mount_pt in ("/var/log", "/tmp", "/run"):
+    if not re.search(rf"^tmpfs\s+{re.escape(mount_pt)}\s+tmpfs\b", prov_body, re.M):
+        sys.exit(f"provision-adas.sh missing volatile tmpfs /etc/fstab mount for {mount_pt}")
+if "rc-update add localmount boot" not in prov_body:
+    sys.exit("provision-adas.sh must enable localmount in OpenRC boot runlevel for tmpfs mounts")
+
+with open("deploy/xen/adas-stub/starship-adas-stub", "r", encoding="utf-8") as f:
+    svc_txt = f.read()
+if "need localmount" not in svc_txt:
+    sys.exit("deploy/xen/adas-stub/starship-adas-stub must depend on localmount")
+PY
+pass "Read-only ADAS guest provisioning configures writable tmpfs for /var/log, /tmp, and /run"
+
+# ------------------------------------------------------------------------------
+# 5c. Unit-test check_stale_socket() from scripts/run-xen.sh
+# ------------------------------------------------------------------------------
+SOCK_TEST_DIR="$(mktemp -d)"
+trap 'rm -rf "${SOCK_TEST_DIR}"' EXIT
+CHECK_STALE_FN="$(awk '/^check_stale_socket\(\)/,/^}/' scripts/run-xen.sh)"
+[ -n "${CHECK_STALE_FN}" ] || fail "Failed to extract check_stale_socket() from scripts/run-xen.sh"
+
+# Case 1: Stale Unix socket (bound then closed) should be probed and unlinked cleanly
+STALE_SOCK="${SOCK_TEST_DIR}/stale.sock"
+python3 - "${STALE_SOCK}" <<'PY'
+import socket, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.bind(sys.argv[1])
+s.close()
+PY
+[ -S "${STALE_SOCK}" ] || fail "Failed to create test stale Unix socket"
+bash -euo pipefail -c "${CHECK_STALE_FN}"$'\n'"check_stale_socket \"\$1\"" _ "${STALE_SOCK}" \
+    || fail "check_stale_socket failed on stale Unix socket"
+[ ! -e "${STALE_SOCK}" ] || fail "check_stale_socket did not unlink stale Unix socket"
+
+# Case 2: Non-socket regular file should be rejected without deletion
+REG_FILE="${SOCK_TEST_DIR}/not-a-sock"
+printf 'keep\n' > "${REG_FILE}"
+if bash -euo pipefail -c "${CHECK_STALE_FN}"$'\n'"check_stale_socket \"\$1\"" _ "${REG_FILE}" 2>/dev/null; then
+    fail "check_stale_socket unexpectedly accepted a regular file"
+fi
+[ -f "${REG_FILE}" ] || fail "check_stale_socket deleted a non-socket regular file"
+
+# Case 3: Active listening Unix socket should be rejected (QEMU already running)
+ACTIVE_SOCK="${SOCK_TEST_DIR}/active.sock"
+python3 - "${ACTIVE_SOCK}" <<'PY' &
+import socket, sys, time
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.bind(sys.argv[1])
+s.listen(1)
+time.sleep(5)
+s.close()
+PY
+LISTENER_PID=$!
+for _ in $(seq 1 50); do
+    [ -S "${ACTIVE_SOCK}" ] && break
+    sleep 0.05
+done
+if bash -euo pipefail -c "${CHECK_STALE_FN}"$'\n'"check_stale_socket \"\$1\"" _ "${ACTIVE_SOCK}" 2>/dev/null; then
+    kill "${LISTENER_PID}" 2>/dev/null || true
+    wait "${LISTENER_PID}" 2>/dev/null || true
+    fail "check_stale_socket unexpectedly unlinked an active listening socket"
+fi
+kill "${LISTENER_PID}" 2>/dev/null || true
+wait "${LISTENER_PID}" 2>/dev/null || true
+rm -rf "${SOCK_TEST_DIR}"
+trap - EXIT
+pass "run-xen.sh check_stale_socket() handles stale, active, and non-socket paths cleanly"
+
 if [ "${LIVE_MODE}" -eq 0 ]; then
     echo ""
     echo "All ${PASS_COUNT} static & dry-run Xen isolation checks PASSED."

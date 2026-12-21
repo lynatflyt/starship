@@ -579,6 +579,20 @@ iface eth0 inet static
     netmask 255.255.255.0
 IFACES
 
+# Preserve immutable read-only rootfs while backing volatile runtime paths
+# (/var/log, /tmp, /run) with tmpfs so supervise-daemon & adas-heartbeat.sh
+# can write telemetry continuously when adas-stub.cfg attaches the disk ro.
+if [ -f /etc/fstab ]; then
+    awk '!/^[[:space:]]*#/ && $2 == "/" && $4 !~ /(^|,)ro(,|$)/ { if ($4 ~ /(^|,)rw(,|$)/) sub(/(^|,)rw(,|$)/, ",ro,", $4); else $4 = $4 ",ro"; gsub(/^,|,$/, "", $4); gsub(/,,+/, ",", $4) } /^[[:space:]]*#/ || ($2 != "/var/log" && $2 != "/tmp" && $2 != "/run") { print }' /etc/fstab > /etc/fstab.tmp
+    mv /etc/fstab.tmp /etc/fstab
+fi
+cat >> /etc/fstab <<'FSTAB'
+tmpfs /var/log tmpfs rw,nosuid,nodev,noexec,mode=0755,size=32m 0 0
+tmpfs /tmp tmpfs rw,nosuid,nodev,mode=1777,size=32m 0 0
+tmpfs /run tmpfs rw,nosuid,nodev,mode=0755,size=16m 0 0
+FSTAB
+
+rc-update add localmount boot 2>/dev/null || true
 rc-update add starship-adas-stub default 2>/dev/null || true
 mkdir -p /etc/cloud
 touch /etc/cloud/cloud-init.disabled
