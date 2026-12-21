@@ -1,10 +1,12 @@
 #include "examples_window.hpp"
 #include "examples_bridge.h"
 
+#include <QBuffer>
 #include <QFile>
 #include <QFileInfo>
 #include <QFileSystemWatcher>
 #include <QGuiApplication>
+#include <QImage>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QMetaObject>
@@ -18,6 +20,8 @@
 
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <thread>
 
@@ -378,4 +382,47 @@ extern "C" int examples_run_qt(
     }
 
     return app.exec();
+}
+
+extern "C" bool examples_encode_jpeg_rgba(
+    const uint8_t *rgba,
+    uint32_t width,
+    uint32_t height,
+    int quality,
+    uint8_t **out_buf,
+    size_t *out_len
+) {
+    if (!rgba || !out_buf || !out_len || width == 0u || height == 0u) {
+        return false;
+    }
+    *out_buf = nullptr;
+    *out_len = 0u;
+    QImage img(
+        rgba,
+        static_cast<int>(width),
+        static_cast<int>(height),
+        static_cast<int>(width) * 4,
+        QImage::Format_RGBA8888
+    );
+    QByteArray encoded;
+    QBuffer buffer(&encoded);
+    if (!buffer.open(QIODevice::WriteOnly)) {
+        return false;
+    }
+    if (!img.save(&buffer, "JPEG", quality) || encoded.isEmpty()) {
+        return false;
+    }
+    const size_t len = static_cast<size_t>(encoded.size());
+    auto *copy = static_cast<uint8_t *>(std::malloc(len));
+    if (!copy) {
+        return false;
+    }
+    std::memcpy(copy, encoded.constData(), len);
+    *out_buf = copy;
+    *out_len = len;
+    return true;
+}
+
+extern "C" void examples_free_bytes(uint8_t *ptr) {
+    std::free(ptr);
 }

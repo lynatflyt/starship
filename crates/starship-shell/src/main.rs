@@ -3,18 +3,18 @@ use starship_protocol::{
     vehicle_ipc::{checked_length, decode, encode, Request, Response, State, LOCAL_SOCKET},
     vehicle_signals::{ChassisSignal, EngineSignal, SecuritySignal, VehicleSignal, VehicleValue},
     widget_ipc::{
-        checked_presentation_length, decode_presentation_body, CardPayload, ClusterPresentation,
-        FramePayload,
+        checked_presentation_length, decode_presentation_body, encode_shell_report, CardPayload,
+        ClusterPresentation, FramePayload, ShellReport, SlotGeometry,
     },
 };
 use std::{
     env,
-    ffi::{c_char, c_int, CString},
+    ffi::{c_char, c_int, c_void, CString},
     io::{self, Read, Write},
     os::unix::net::UnixStream,
     path::{Path, PathBuf},
     process,
-    sync::Arc,
+    sync::{Arc, Mutex},
     thread,
     time::Duration,
 };
@@ -30,8 +30,16 @@ struct ClusterModelHandle {
     _private: [u8; 0],
 }
 
+type ClusterSlotGeometryFn =
+    extern "C" fn(ctx: *mut c_void, logical_width: u32, logical_height: u32, scale_x100: u16);
+
 extern "C" {
     fn cluster_model_create() -> *mut ClusterModelHandle;
+    fn cluster_model_set_geometry_callback(
+        handle: *mut ClusterModelHandle,
+        cb: ClusterSlotGeometryFn,
+        ctx: *mut c_void,
+    );
     fn cluster_model_update(
         handle: *mut ClusterModelHandle,
         feed_status: *const c_char,
@@ -370,6 +378,84 @@ fn follow_vehicle(path: &Path, bridge: Arc<ModelBridge>, trace: bool) {
     }
 }
 
+struct WidgetReportSink {
+    latest_geometry: Mutex<Option<SlotGeometry>>,
+    writer: Mutex<Option<UnixStream>>,
+}
+
+impl WidgetReportSink {
+    fn new() -> Self {
+        Self {
+            latest_geometry: Mutex::new(None),
+            writer: Mutex::new(None),
+        }
+    }
+
+    fn set_writer(&self, writer: Option<UnixStream>) {
+        let mut wr_guard = self.writer.lock().expect("widget report writer mutex");
+        *wr_guard = writer;
+        if let Some(stream) = wr_guard.as_mut() {
+            if let Ok(wire) = encode_shell_report(&ShellReport::FramePresented { seq: 0 }) {
+                let _ = stream.write_all(&wire);
+            }
+            if let Some(geom) = self
+                .latest_geometry
+                .lock()
+                .expect("widget geometry mutex")
+                .clone()
+            {
+                if let Ok(wire) = encode_shell_report(&ShellReport::SlotGeometry { geometry: geom })
+                {
+                    let _ = stream.write_all(&wire);
+                }
+            }
+        }
+    }
+
+    fn report_geometry(&self, logical_width: u32, logical_height: u32, scale_x100: u16) {
+        let geom = SlotGeometry::from_logical_and_scale(logical_width, logical_height, scale_x100);
+        {
+            let mut g = self.latest_geometry.lock().expect("widget geometry mutex");
+            if g.as_ref() == Some(&geom) {
+                return;
+            }
+            *g = Some(geom.clone());
+        }
+        if let Ok(wire) = encode_shell_report(&ShellReport::SlotGeometry { geometry: geom }) {
+            let mut wr_guard = self.writer.lock().expect("widget report writer mutex");
+            if let Some(stream) = wr_guard.as_mut() {
+                if stream.write_all(&wire).is_err() {
+                    *wr_guard = None;
+                }
+            }
+        }
+    }
+
+    fn report_frame_presented(&self, seq: u64) {
+        if let Ok(wire) = encode_shell_report(&ShellReport::FramePresented { seq }) {
+            let mut wr_guard = self.writer.lock().expect("widget report writer mutex");
+            if let Some(stream) = wr_guard.as_mut() {
+                if stream.write_all(&wire).is_err() {
+                    *wr_guard = None;
+                }
+            }
+        }
+    }
+}
+
+extern "C" fn on_slot_geometry(
+    ctx: *mut c_void,
+    logical_width: u32,
+    logical_height: u32,
+    scale_x100: u16,
+) {
+    if ctx.is_null() {
+        return;
+    }
+    let sink = unsafe { &*(ctx as *const WidgetReportSink) };
+    sink.report_geometry(logical_width, logical_height, scale_x100);
+}
+
 fn read_presentation_update(stream: &mut UnixStream) -> io::Result<ClusterPresentation> {
     let mut hdr = [0u8; 4];
     stream.read_exact(&mut hdr)?;
@@ -379,33 +465,47 @@ fn read_presentation_update(stream: &mut UnixStream) -> io::Result<ClusterPresen
     decode_presentation_body(&body)
 }
 
-fn follow_widget_presentation(path: &Path, bridge: Arc<ModelBridge>) {
+fn follow_widget_presentation(
+    path: &Path,
+    bridge: Arc<ModelBridge>,
+    report_sink: Arc<WidgetReportSink>,
+) {
     let mut active = false;
     loop {
         if let Ok(mut stream) = UnixStream::connect(path) {
+            if let Ok(wr) = stream.try_clone() {
+                let _ = wr.set_write_timeout(Some(Duration::from_secs(1)));
+                report_sink.set_writer(Some(wr));
+            }
             loop {
                 match read_presentation_update(&mut stream) {
                     Ok(ClusterPresentation::Idle) => {
                         active = false;
                         if !bridge.set_widget_idle() {
+                            report_sink.set_writer(None);
                             return;
                         }
                     }
                     Ok(ClusterPresentation::Card { widget_id, card }) => {
                         active = true;
                         if !bridge.set_widget_card(&widget_id, &card) {
+                            report_sink.set_writer(None);
                             return;
                         }
                     }
                     Ok(ClusterPresentation::Frame { widget_id, frame }) => {
                         active = true;
+                        let seq = frame.seq;
                         if !bridge.set_widget_frame(&widget_id, &frame) {
+                            report_sink.set_writer(None);
                             return;
                         }
+                        report_sink.report_frame_presented(seq);
                     }
                     Err(_) => break,
                 }
             }
+            report_sink.set_writer(None);
         }
         if active {
             active = false;
@@ -419,6 +519,14 @@ fn follow_widget_presentation(path: &Path, bridge: Arc<ModelBridge>) {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let bridge = Arc::new(ModelBridge::new());
+    let report_sink = Arc::new(WidgetReportSink::new());
+    unsafe {
+        cluster_model_set_geometry_callback(
+            bridge.ptr,
+            on_slot_geometry,
+            Arc::as_ptr(&report_sink) as *mut c_void,
+        );
+    }
     let socket = env::var_os("STARSHIP_VEHICLE_LOCAL_SOCKET")
         .map(PathBuf::from)
         .or_else(|| {
@@ -435,9 +543,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if let Some(widget_state_socket) = env::var_os(WIDGET_STATE_SOCKET_ENV).map(PathBuf::from) {
         let thread_bridge = Arc::clone(&bridge);
-        thread::spawn(move || follow_widget_presentation(&widget_state_socket, thread_bridge));
+        let thread_sink = Arc::clone(&report_sink);
+        thread::spawn(move || {
+            follow_widget_presentation(&widget_state_socket, thread_bridge, thread_sink)
+        });
     }
     let code = bridge.run_qt();
+    unsafe {
+        cluster_model_set_geometry_callback(bridge.ptr, on_slot_geometry, std::ptr::null_mut());
+    }
     if code != 0 {
         process::exit(code);
     }

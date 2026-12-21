@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Window
 
 Window {
     visible: true
@@ -419,6 +420,24 @@ Window {
                 anchors.margins: 22
                 visible: root.widgetOpen > 0.005
                 opacity: root.widgetOpen
+
+                function publishGeometry() {
+                    var innerW = Math.round(width - 8);
+                    var innerH = Math.round(height - 8);
+                    if (innerW > 0 && innerH > 0) {
+                        var dpr = Screen.devicePixelRatio > 0 ? Screen.devicePixelRatio : 1.0;
+                        clusterModel.reportSlotGeometry(innerW, innerH, dpr);
+                    }
+                }
+                Component.onCompleted: publishGeometry()
+                onWidthChanged: publishGeometry()
+                onHeightChanged: publishGeometry()
+                Connections {
+                    target: Screen
+                    function onDevicePixelRatioChanged() {
+                        widgetStage.publishGeometry();
+                    }
+                }
 
                 // Mode A1: Trusted NowPlaying native card template
                 Rectangle {

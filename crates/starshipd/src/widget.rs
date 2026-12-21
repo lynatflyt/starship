@@ -12,10 +12,12 @@
 
 use anyhow::{Context, Result};
 use starship_protocol::widget_ipc::{
-    checked_board_frame_length, decode_card_frame, decode_control, decode_pixel_frame,
-    encode_board_frame, encode_card_frame, encode_control, encode_pixel_frame, encode_presentation,
-    validate_widget_id, BoardControlEvent, BoardControlRequest, BoardFrameKind,
-    ClusterPresentation, DenyReason, DropReason, HostEvent, HostRequest, WidgetPayloadMode,
+    checked_board_frame_length, checked_control_length, decode_card_frame, decode_control,
+    decode_pixel_frame, decode_shell_report_body, encode_board_frame, encode_card_frame,
+    encode_control, encode_pixel_frame, encode_presentation, validate_widget_id,
+    BoardControlEvent, BoardControlRequest, BoardFrameKind, ClusterPresentation, DenyReason,
+    DropReason, FramePayload, HostEvent, HostRequest, ShellReport, SlotGeometry,
+    WidgetPayloadMode, DEFAULT_CREDIT_WINDOW,
 };
 use std::{
     collections::VecDeque,
@@ -25,14 +27,17 @@ use std::{
     os::{fd::AsRawFd, unix::fs::PermissionsExt},
     path::{Path, PathBuf},
     pin::Pin,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
+    },
     task::{Context as TaskContext, Poll},
     time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::{TcpListener, TcpStream, UnixListener, UnixStream},
-    sync::{watch, Mutex, OwnedMutexGuard},
+    sync::{broadcast, watch, Mutex, OwnedMutexGuard},
 };
 
 use crate::identity;
@@ -42,7 +47,9 @@ const DEFAULT_WIDGET_LEASE_TIMEOUT: Duration = Duration::from_secs(5);
 const IDLE_CLIENT_TIMEOUT: Duration = Duration::from_secs(10);
 const BIND_RETRY_WINDOW: Duration = Duration::from_secs(10);
 const SLOT_ACQUIRE_TIMEOUT: Duration = Duration::from_millis(300);
-const WATCHDOG_TICK_INTERVAL: Duration = Duration::from_millis(200);
+const WATCHDOG_TICK_INTERVAL: Duration = Duration::from_millis(50);
+const FRAME_ACK_FALLBACK_TIMEOUT: Duration = Duration::from_millis(200);
+const RESIZE_GRACE_WINDOW: Duration = Duration::from_millis(500);
 const CARD_MAX_UPDATES_PER_SEC: usize = 20;
 const CARD_FLOOD_LIMIT_PER_SEC: usize = 60;
 
@@ -253,12 +260,14 @@ enum RateDecision {
     Flood,
 }
 
-/// Sliding-window rate limiter & FPS capper enforced independently on Cluster.
+/// Token-bucket rate limiter & sliding-window flood detector enforced independently on Cluster.
 #[derive(Debug)]
 struct PayloadRateLimiter {
-    min_interval: Duration,
+    capacity: f64,
+    refill_per_sec: f64,
+    tokens: f64,
+    last_refill: Option<Instant>,
     flood_limit_per_sec: usize,
-    last_accepted: Option<Instant>,
     recent_arrivals: VecDeque<Instant>,
 }
 
@@ -266,20 +275,22 @@ impl PayloadRateLimiter {
     fn for_mode(mode: WidgetPayloadMode) -> Self {
         match mode {
             WidgetPayloadMode::StructuredCard => Self {
-                min_interval: Duration::from_millis(1000 / CARD_MAX_UPDATES_PER_SEC as u64),
+                capacity: 4.0,
+                refill_per_sec: CARD_MAX_UPDATES_PER_SEC as f64,
+                tokens: 4.0,
+                last_refill: None,
                 flood_limit_per_sec: CARD_FLOOD_LIMIT_PER_SEC,
-                last_accepted: None,
                 recent_arrivals: VecDeque::new(),
             },
             WidgetPayloadMode::FrameStream { max_fps, .. } => {
-                let fps = u64::from(max_fps.max(1));
-                // Allow slight scheduling jitter (90% of nominal frame period).
-                let min_ms = (900 / fps).max(1);
+                let fps = f64::from(max_fps.max(1));
                 let flood_limit = (usize::from(max_fps) * 3).max(60);
                 Self {
-                    min_interval: Duration::from_millis(min_ms),
+                    capacity: 3.0,
+                    refill_per_sec: fps,
+                    tokens: 3.0,
+                    last_refill: None,
                     flood_limit_per_sec: flood_limit,
-                    last_accepted: None,
                     recent_arrivals: VecDeque::new(),
                 }
             }
@@ -297,13 +308,17 @@ impl PayloadRateLimiter {
         if self.recent_arrivals.len() > self.flood_limit_per_sec {
             return RateDecision::Flood;
         }
-        if let Some(prev) = self.last_accepted {
-            if now.saturating_duration_since(prev) < self.min_interval {
-                return RateDecision::Throttle;
-            }
+        if let Some(prev) = self.last_refill {
+            let elapsed = now.saturating_duration_since(prev).as_secs_f64();
+            self.tokens = (self.tokens + elapsed * self.refill_per_sec).min(self.capacity);
         }
-        self.last_accepted = Some(now);
-        RateDecision::Accept
+        self.last_refill = Some(now);
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            RateDecision::Accept
+        } else {
+            RateDecision::Throttle
+        }
     }
 }
 
@@ -403,14 +418,36 @@ fn publish_presentation(
     });
 }
 
+fn validate_frame_with_grace(
+    frame: &FramePayload,
+    current_mode: WidgetPayloadMode,
+    grace: Option<(WidgetPayloadMode, Instant)>,
+    now: Instant,
+) -> io::Result<()> {
+    match frame.validate_against_mode(current_mode) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            if let Some((prev_mode, expires_at)) = grace {
+                if now <= expires_at && frame.validate_against_mode(prev_mode).is_ok() {
+                    return Ok(());
+                }
+            }
+            Err(err)
+        }
+    }
+}
+
 struct ActiveClusterSession {
     session_id: u64,
     widget_id: String,
+    requested_mode: WidgetPayloadMode,
     mode: WidgetPayloadMode,
+    previous_mode_grace: Option<(WidgetPayloadMode, Instant)>,
     started_at: Instant,
     last_lease_activity: Instant,
     presented_sent: bool,
     rate_limiter: PayloadRateLimiter,
+    pending_frame_acks: VecDeque<(u64, Instant)>,
     presentation_tx: watch::Sender<Arc<ClusterPresentation>>,
 }
 
@@ -444,18 +481,83 @@ pub fn bind_cluster_widget_state_socket(path: &Path, isolate: bool) -> Result<Un
     Ok(listener)
 }
 
+struct ShellConnectionGuard {
+    connected_count: Arc<AtomicUsize>,
+    ack_capable: Arc<AtomicBool>,
+}
+
+impl Drop for ShellConnectionGuard {
+    fn drop(&mut self) {
+        if self.connected_count.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.ack_capable.store(false, Ordering::Release);
+        }
+    }
+}
+
 async fn serve_cluster_widget_state(
     listener: UnixListener,
     rx: watch::Receiver<Arc<ClusterPresentation>>,
+    geometry_tx: watch::Sender<SlotGeometry>,
+    presented_tx: broadcast::Sender<u64>,
+    shell_connected_count: Arc<AtomicUsize>,
+    shell_ack_capable: Arc<AtomicBool>,
 ) {
-    while let Ok((mut stream, _)) = listener.accept().await {
+    while let Ok((stream, _)) = listener.accept().await {
         let mut sub_rx = rx.clone();
+        let geom_tx = geometry_tx.clone();
+        let presented_tx = presented_tx.clone();
+        shell_connected_count.fetch_add(1, Ordering::AcqRel);
+        let conn_guard = ShellConnectionGuard {
+            connected_count: Arc::clone(&shell_connected_count),
+            ack_capable: Arc::clone(&shell_ack_capable),
+        };
+        let ack_capable = Arc::clone(&shell_ack_capable);
+        let (mut rd, mut wr) = stream.into_split();
+
+        let read_task = tokio::spawn(async move {
+            let _conn_guard = conn_guard;
+            let mut hdr = [0u8; 4];
+            loop {
+                if rd.read_exact(&mut hdr).await.is_err() {
+                    break;
+                }
+                let Ok(len) = checked_control_length(u32::from_be_bytes(hdr)) else {
+                    break;
+                };
+                let mut body = vec![0u8; len];
+                if rd.read_exact(&mut body).await.is_err() {
+                    break;
+                }
+                let Ok(report) = decode_shell_report_body(&body) else {
+                    continue;
+                };
+                match report {
+                    ShellReport::SlotGeometry { geometry } => {
+                        geom_tx.send_if_modified(|current| {
+                            if *current == geometry {
+                                false
+                            } else {
+                                *current = geometry;
+                                true
+                            }
+                        });
+                    }
+                    ShellReport::FramePresented { seq } => {
+                        ack_capable.store(true, Ordering::Release);
+                        let _ = presented_tx.send(seq);
+                    }
+                }
+            }
+        });
+
         tokio::spawn(async move {
             let initial = Arc::clone(&*sub_rx.borrow_and_update());
             let Ok(wire) = encode_presentation(&initial) else {
+                read_task.abort();
                 return;
             };
-            if stream.write_all(&wire).await.is_err() {
+            if wr.write_all(&wire).await.is_err() {
+                read_task.abort();
                 return;
             }
             while sub_rx.changed().await.is_ok() {
@@ -463,10 +565,11 @@ async fn serve_cluster_widget_state(
                 let Ok(wire) = encode_presentation(&next) else {
                     continue;
                 };
-                if stream.write_all(&wire).await.is_err() {
+                if wr.write_all(&wire).await.is_err() {
                     break;
                 }
             }
+            read_task.abort();
         });
     }
 }
@@ -495,6 +598,10 @@ async fn run_cluster_widget_supervisor_with_lease(
     let listener = BoardListener::bind(&board_endpoint, isolate).await?;
     let active_slot = Arc::new(Mutex::new(()));
     let (presentation_tx, presentation_rx) = watch::channel(Arc::new(ClusterPresentation::Idle));
+    let (geometry_tx, geometry_rx) = watch::channel(SlotGeometry::default_cluster_slot());
+    let (presented_tx, _) = broadcast::channel::<u64>(64);
+    let shell_connected_count = Arc::new(AtomicUsize::new(0));
+    let shell_ack_capable = Arc::new(AtomicBool::new(false));
 
     struct StateTaskGuard(Option<tokio::task::JoinHandle<()>>);
     impl Drop for StateTaskGuard {
@@ -505,18 +612,33 @@ async fn run_cluster_widget_supervisor_with_lease(
         }
     }
     let _state_task = StateTaskGuard(state_listener.map(|state_listener| {
-        tokio::spawn(serve_cluster_widget_state(state_listener, presentation_rx))
+        tokio::spawn(serve_cluster_widget_state(
+            state_listener,
+            presentation_rx,
+            geometry_tx,
+            presented_tx.clone(),
+            Arc::clone(&shell_connected_count),
+            Arc::clone(&shell_ack_capable),
+        ))
     }));
 
     loop {
         let board_stream = listener.accept().await?;
         let active_slot = Arc::clone(&active_slot);
         let presentation_tx = presentation_tx.clone();
+        let geometry_rx = geometry_rx.clone();
+        let presented_rx = presented_tx.subscribe();
+        let shell_connected_count = Arc::clone(&shell_connected_count);
+        let shell_ack_capable = Arc::clone(&shell_ack_capable);
         tokio::spawn(async move {
             if let Err(err) = handle_cluster_board_client(
                 board_stream,
                 &active_slot,
                 &presentation_tx,
+                geometry_rx,
+                presented_rx,
+                shell_connected_count,
+                shell_ack_capable,
                 lease_timeout,
             )
             .await
@@ -531,6 +653,10 @@ async fn handle_cluster_board_client(
     board_stream: BoardStream,
     active_slot: &Arc<Mutex<()>>,
     presentation_tx: &watch::Sender<Arc<ClusterPresentation>>,
+    mut geometry_rx: watch::Receiver<SlotGeometry>,
+    mut presented_rx: broadcast::Receiver<u64>,
+    shell_connected_count: Arc<AtomicUsize>,
+    shell_ack_capable: Arc<AtomicBool>,
     lease_timeout: Duration,
 ) -> Result<()> {
     let (mut board_rd, mut board_wr) = board_stream.into_split();
@@ -540,11 +666,63 @@ async fn handle_cluster_board_client(
     let mut slot_guard: Option<OwnedMutexGuard<()>> = None;
     let mut idle_since = Instant::now();
     let mut tick = tokio::time::interval(WATCHDOG_TICK_INTERVAL);
+    let mut presented_open = true;
 
     loop {
         tokio::select! {
+            changed = geometry_rx.changed() => {
+                if changed.is_ok() {
+                    let new_geom = geometry_rx.borrow_and_update().clone();
+                    if let Some(session) = active.as_mut() {
+                        if matches!(session.mode, WidgetPayloadMode::FrameStream { .. }) {
+                            let next_mode = new_geom.negotiate_mode(session.requested_mode);
+                            let now = Instant::now();
+                            session.previous_mode_grace = Some((session.mode, now + RESIZE_GRACE_WINDOW));
+                            session.mode = next_mode;
+                            session.rate_limiter = PayloadRateLimiter::for_mode(next_mode);
+                            let _ = send_framed_control(
+                                &mut board_wr,
+                                &BoardControlEvent::Reconfigure {
+                                    session_id: session.session_id,
+                                    mode: next_mode,
+                                    geometry: new_geom,
+                                },
+                            ).await;
+                        }
+                    }
+                }
+            }
+            presented = presented_rx.recv(), if presented_open => {
+                match presented {
+                    Ok(presented_seq) => {
+                        if let Some(session) = active.as_mut() {
+                            let sid = session.session_id;
+                            while session
+                                .pending_frame_acks
+                                .front()
+                                .is_some_and(|&(seq, _)| seq <= presented_seq)
+                            {
+                                if let Some((seq, _)) = session.pending_frame_acks.pop_front() {
+                                    let _ = send_framed_control(
+                                        &mut board_wr,
+                                        &BoardControlEvent::FrameAck {
+                                            session_id: sid,
+                                            seq,
+                                            credits: 1,
+                                        },
+                                    ).await;
+                                }
+                            }
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => {
+                        presented_open = false;
+                    }
+                }
+            }
             _ = tick.tick() => {
-                if let Some(session) = active.as_ref() {
+                if let Some(session) = active.as_mut() {
                     let now = Instant::now();
                     let drop_reason = if !session.presented_sent
                         && now.duration_since(session.started_at) >= WIDGET_START_TIMEOUT
@@ -564,6 +742,24 @@ async fn handle_cluster_board_client(
                             &mut board_wr,
                             &BoardControlEvent::NotPresented { session_id: sid, reason },
                         ).await;
+                    } else {
+                        let sid = session.session_id;
+                        while session
+                            .pending_frame_acks
+                            .front()
+                            .is_some_and(|&(_, deadline)| now >= deadline)
+                        {
+                            if let Some((seq, _)) = session.pending_frame_acks.pop_front() {
+                                let _ = send_framed_control(
+                                    &mut board_wr,
+                                    &BoardControlEvent::FrameAck {
+                                        session_id: sid,
+                                        seq,
+                                        credits: 1,
+                                    },
+                                ).await;
+                            }
+                        }
                     }
                 } else {
                     release_slot(&mut slot_guard);
@@ -623,20 +819,30 @@ async fn handle_cluster_board_client(
                                 };
                                 slot_guard = Some(guard);
 
+                                let geom = geometry_rx.borrow_and_update().clone();
+                                let approved_mode = geom.negotiate_mode(mode);
                                 let now = Instant::now();
                                 active = Some(ActiveClusterSession {
                                     session_id,
                                     widget_id,
-                                    mode,
+                                    requested_mode: mode,
+                                    mode: approved_mode,
+                                    previous_mode_grace: None,
                                     started_at: now,
                                     last_lease_activity: now,
                                     presented_sent: false,
-                                    rate_limiter: PayloadRateLimiter::for_mode(mode),
+                                    rate_limiter: PayloadRateLimiter::for_mode(approved_mode),
+                                    pending_frame_acks: VecDeque::new(),
                                     presentation_tx: presentation_tx.clone(),
                                 });
                                 send_framed_control(
                                     &mut board_wr,
-                                    &BoardControlEvent::Approved { session_id, mode },
+                                    &BoardControlEvent::Approved {
+                                        session_id,
+                                        mode: approved_mode,
+                                        geometry: Some(geom),
+                                        credit_window: DEFAULT_CREDIT_WINDOW,
+                                    },
                                 ).await?;
                             }
                             BoardControlRequest::Heartbeat { session_id, seq } => {
@@ -744,9 +950,16 @@ async fn handle_cluster_board_client(
                         let Some(session) = active.as_mut() else {
                             continue;
                         };
+                        let now = Instant::now();
                         let valid = match parsed {
                             Ok((sid, frame)) if sid == session.session_id => {
-                                frame.validate_against_mode(session.mode).map(|()| (sid, frame))
+                                validate_frame_with_grace(
+                                    &frame,
+                                    session.mode,
+                                    session.previous_mode_grace,
+                                    now,
+                                )
+                                .map(|()| (sid, frame))
                             }
                             Ok(_) => continue,
                             Err(err) => Err(err),
@@ -764,7 +977,7 @@ async fn handle_cluster_board_client(
                             ).await;
                             continue;
                         };
-                        let now = Instant::now();
+                        let frame_seq = frame.seq;
                         session.last_lease_activity = now;
                         match session.rate_limiter.check(now) {
                             RateDecision::Accept => {
@@ -782,8 +995,33 @@ async fn handle_cluster_board_client(
                                         &BoardControlEvent::Presented { session_id },
                                     ).await;
                                 }
+                                if shell_ack_capable.load(Ordering::Acquire)
+                                    && shell_connected_count.load(Ordering::Acquire) > 0
+                                {
+                                    session
+                                        .pending_frame_acks
+                                        .push_back((frame_seq, now + FRAME_ACK_FALLBACK_TIMEOUT));
+                                } else {
+                                    let _ = send_framed_control(
+                                        &mut board_wr,
+                                        &BoardControlEvent::FrameAck {
+                                            session_id,
+                                            seq: frame_seq,
+                                            credits: 1,
+                                        },
+                                    ).await;
+                                }
                             }
-                            RateDecision::Throttle => {}
+                            RateDecision::Throttle => {
+                                let _ = send_framed_control(
+                                    &mut board_wr,
+                                    &BoardControlEvent::FrameAck {
+                                        session_id,
+                                        seq: frame_seq,
+                                        credits: 1,
+                                    },
+                                ).await;
+                            }
                             RateDecision::Flood => {
                                 let sid = session.session_id;
                                 active = None;
@@ -968,8 +1206,13 @@ pub(crate) async fn handle_infotainment_app(
         anyhow::bail!("expected control reply to OpenWidget");
     }
     let reply: BoardControlEvent = decode_control(&payload)?;
-    let approved_mode = match reply {
-        BoardControlEvent::Approved { mode, .. } => mode,
+    let (mut approved_mode, approved_geometry, credit_window) = match reply {
+        BoardControlEvent::Approved {
+            mode,
+            geometry,
+            credit_window,
+            ..
+        } => (mode, geometry, credit_window),
         BoardControlEvent::Denied { reason, .. } => {
             send_framed_control(&mut app_wr, &HostEvent::Denied { reason }).await?;
             return Ok(());
@@ -985,12 +1228,15 @@ pub(crate) async fn handle_infotainment_app(
             return Ok(());
         }
     };
+    let mut prev_mode_grace: Option<(WidgetPayloadMode, Instant)> = None;
 
     send_framed_control(
         &mut app_wr,
         &HostEvent::Approved {
             session_id,
             mode: approved_mode,
+            geometry: approved_geometry,
+            credit_window,
         },
     )
     .await?;
@@ -1068,8 +1314,9 @@ pub(crate) async fn handle_infotainment_app(
                         send_raw_frame(&mut board_wr, BoardFrameKind::CardPayload, &body).await?;
                     }
                     BoardFrameKind::FramePayload => {
+                        let now = Instant::now();
                         let valid = decode_pixel_frame(&payload).and_then(|(_, frame)| {
-                            frame.validate_against_mode(approved_mode)?;
+                            validate_frame_with_grace(&frame, approved_mode, prev_mode_grace, now)?;
                             Ok(frame)
                         });
                         let Ok(frame) = valid else {
@@ -1107,6 +1354,39 @@ pub(crate) async fn handle_infotainment_app(
                     match ev {
                         BoardControlEvent::Presented { session_id } => {
                             send_framed_control(&mut app_wr, &HostEvent::Presented { session_id }).await?;
+                        }
+                        BoardControlEvent::Reconfigure {
+                            session_id,
+                            mode,
+                            geometry,
+                        } => {
+                            prev_mode_grace =
+                                Some((approved_mode, Instant::now() + RESIZE_GRACE_WINDOW));
+                            approved_mode = mode;
+                            send_framed_control(
+                                &mut app_wr,
+                                &HostEvent::Reconfigure {
+                                    session_id,
+                                    mode,
+                                    geometry,
+                                },
+                            )
+                            .await?;
+                        }
+                        BoardControlEvent::FrameAck {
+                            session_id,
+                            seq,
+                            credits,
+                        } => {
+                            send_framed_control(
+                                &mut app_wr,
+                                &HostEvent::FrameAck {
+                                    session_id,
+                                    seq,
+                                    credits,
+                                },
+                            )
+                            .await?;
                         }
                         BoardControlEvent::HeartbeatAck { session_id, seq } => {
                             send_framed_control(&mut app_wr, &HostEvent::HeartbeatAck { session_id, seq }).await?;
@@ -1155,21 +1435,35 @@ mod tests {
             max_fps: 10,
         });
         let t0 = Instant::now();
+        // Token bucket capacity=3.0 allows tight TCP-coalesced bursts of up to 3 frames.
         assert_eq!(limiter.check(t0), RateDecision::Accept);
-        // Immediate second frame within 10ms should be throttled (not flooded yet).
+        assert_eq!(
+            limiter.check(t0 + Duration::from_millis(2)),
+            RateDecision::Accept
+        );
+        assert_eq!(
+            limiter.check(t0 + Duration::from_millis(4)),
+            RateDecision::Accept
+        );
+        // 4th rapid frame before refill is throttled (not flooded yet).
         assert_eq!(
             limiter.check(t0 + Duration::from_millis(10)),
             RateDecision::Throttle
         );
-        // Frame after 100ms (10 FPS) should be accepted.
+        // After ~100ms refill (10 FPS -> 1 token), next frame is accepted.
         assert_eq!(
-            limiter.check(t0 + Duration::from_millis(100)),
+            limiter.check(t0 + Duration::from_millis(110)),
             RateDecision::Accept
+        );
+        // Sustained excess immediately after refill throttles again.
+        assert_eq!(
+            limiter.check(t0 + Duration::from_millis(115)),
+            RateDecision::Throttle
         );
         // Sustained flood > 60 frames inside 1s triggers Flood.
         let mut saw_flood = false;
         for i in 0..80 {
-            if limiter.check(t0 + Duration::from_millis(110 + i)) == RateDecision::Flood {
+            if limiter.check(t0 + Duration::from_millis(120 + i)) == RateDecision::Flood {
                 saw_flood = true;
                 break;
             }
@@ -1257,13 +1551,15 @@ mod tests {
                     mode: WidgetPayloadMode::StructuredCard,
                 },
             );
-            assert_eq!(
-                recv_app_event(&mut app),
+            match recv_app_event(&mut app) {
                 HostEvent::Approved {
                     session_id: 1,
                     mode: WidgetPayloadMode::StructuredCard,
-                }
-            );
+                    geometry: Some(_),
+                    credit_window: DEFAULT_CREDIT_WINDOW,
+                } => {}
+                other => panic!("unexpected Approved event: {other:?}"),
+            }
 
             let card = CardPayload::TurnByTurn {
                 instruction: "Turn right onto Market St".into(),
@@ -1325,18 +1621,21 @@ mod tests {
                     mode,
                 },
             );
-            assert_eq!(
-                recv_app_event(&mut app),
+            match recv_app_event(&mut app) {
                 HostEvent::Approved {
                     session_id: 2,
-                    mode,
-                }
-            );
+                    mode: approved_mode,
+                    geometry: Some(_),
+                    credit_window: DEFAULT_CREDIT_WINDOW,
+                } => assert_eq!(approved_mode, mode),
+                other => panic!("unexpected Approved event: {other:?}"),
+            }
 
             let frame = FramePayload {
                 width: 16,
                 height: 8,
                 format: FrameFormat::Rgba8888,
+                seq: 1,
                 data: vec![0x7f; 16 * 8 * 4],
             };
             let px_body = encode_pixel_frame(2, &frame).unwrap();
@@ -1346,6 +1645,14 @@ mod tests {
             assert_eq!(
                 recv_app_event(&mut app),
                 HostEvent::Presented { session_id: 2 }
+            );
+            assert_eq!(
+                recv_app_event(&mut app),
+                HostEvent::FrameAck {
+                    session_id: 2,
+                    seq: 1,
+                    credits: 1,
+                }
             );
             assert_eq!(
                 read_presentation(&mut state_sub),
@@ -1360,6 +1667,7 @@ mod tests {
                 width: 64,
                 height: 16,
                 format: FrameFormat::Rgba8888,
+                seq: 2,
                 data: vec![0x11; 64 * 16 * 4],
             };
             let bad_body = encode_pixel_frame(2, &oversized).unwrap();
@@ -1523,6 +1831,7 @@ mod tests {
             width: 128,
             height: 128,
             format: FrameFormat::Rgba8888,
+            seq: 5,
             data: vec![0x5a; 128 * 128 * 4],
         };
         let expected = sample.clone();
@@ -1567,5 +1876,290 @@ mod tests {
         assert!(cancellations > 0);
         assert!(reader.read_frame(&mut server).await.unwrap().is_none());
         writer.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn slot_geometry_negotiation_dynamic_reconfigure_and_frame_ack_flow() {
+        use starship_protocol::widget_ipc::encode_shell_report;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let board_ep = BoardEndpoint::Unix(tmp.path().join(WIDGET_BOARD_SOCKET));
+        let host_sock = tmp.path().join("widget-host.sock");
+        let state_sock = tmp.path().join("cluster-widget-state.sock");
+        let state_listener = bind_cluster_widget_state_socket(&state_sock, false).unwrap();
+
+        let sup_task = tokio::spawn(run_cluster_widget_supervisor(
+            board_ep.clone(),
+            Some(state_listener),
+            false,
+        ));
+        let host_task = tokio::spawn(run_infotainment_widget_host(
+            host_sock.clone(),
+            Some(board_ep.clone()),
+            false,
+        ));
+
+        for _ in 0..50 {
+            if host_sock.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // Shell connects and reports a HiDPI 1280x960 (640x480 @ 2.0x DPR) widget slot.
+        let mut state_sub = std::os::unix::net::UnixStream::connect(&state_sock).unwrap();
+        state_sub
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        assert_eq!(read_presentation(&mut state_sub), ClusterPresentation::Idle);
+
+        let initial_geom = SlotGeometry::from_logical_and_scale(640, 480, 200);
+        let report_wire = encode_shell_report(&ShellReport::SlotGeometry {
+            geometry: initial_geom.clone(),
+        })
+        .unwrap();
+        state_sub.write_all(&report_wire).unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // App requests up to 2048x1536 JPEG @ 30fps -> Cluster locks to exact 1280x960 @ 2.0x DPR!
+        let mut app = std::os::unix::net::UnixStream::connect(&host_sock).unwrap();
+        app.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        send_app_control(
+            &mut app,
+            &HostRequest::OpenSession {
+                widget_id: "org.starship.maps.hires".into(),
+                mode: WidgetPayloadMode::FrameStream {
+                    max_width: 2048,
+                    max_height: 1536,
+                    format: FrameFormat::Jpeg,
+                    max_fps: 30,
+                },
+            },
+        );
+        match recv_app_event(&mut app) {
+            HostEvent::Approved {
+                session_id: 1,
+                mode:
+                    WidgetPayloadMode::FrameStream {
+                        max_width: 1280,
+                        max_height: 960,
+                        format: FrameFormat::Jpeg,
+                        max_fps: 30,
+                    },
+                geometry: Some(geom),
+                credit_window: DEFAULT_CREDIT_WINDOW,
+            } => assert_eq!(geom, initial_geom),
+            other => panic!("unexpected Approved event: {other:?}"),
+        }
+
+        // Shell resizes slot to 1440x900 (960x600 @ 1.5x DPR) -> App receives Reconfigure!
+        let resized_geom = SlotGeometry::from_logical_and_scale(960, 600, 150);
+        let resize_wire = encode_shell_report(&ShellReport::SlotGeometry {
+            geometry: resized_geom.clone(),
+        })
+        .unwrap();
+        state_sub.write_all(&resize_wire).unwrap();
+
+        match recv_app_event(&mut app) {
+            HostEvent::Reconfigure {
+                session_id: 1,
+                mode:
+                    WidgetPayloadMode::FrameStream {
+                        max_width: 1440,
+                        max_height: 900,
+                        format: FrameFormat::Jpeg,
+                        max_fps: 30,
+                    },
+                geometry,
+            } => assert_eq!(geometry, resized_geom),
+            other => panic!("unexpected Reconfigure event: {other:?}"),
+        }
+
+        // In-flight frame at the OLD 1280x960 dimensions during the 500ms resize grace window
+        // must still be accepted cleanly without tearing down the session!
+        let make_jpeg = |w: u16, h: u16, seq: u64| {
+            let mut data = vec![0xff, 0xd8, 0xff, 0xc0, 0x00, 0x0b, 0x08];
+            data.extend_from_slice(&h.to_be_bytes());
+            data.extend_from_slice(&w.to_be_bytes());
+            data.extend_from_slice(&[0x01, 0x01, 0x11, 0x00, 0xff, 0xd9]);
+            FramePayload {
+                width: u32::from(w),
+                height: u32::from(h),
+                format: FrameFormat::Jpeg,
+                seq,
+                data,
+            }
+        };
+
+        let inflight_old = make_jpeg(1280, 960, 1);
+        let body = encode_pixel_frame(1, &inflight_old).unwrap();
+        app.write_all(&encode_board_frame(BoardFrameKind::FramePayload, &body).unwrap())
+            .unwrap();
+        assert_eq!(
+            recv_app_event(&mut app),
+            HostEvent::Presented { session_id: 1 }
+        );
+        assert_eq!(
+            recv_app_event(&mut app),
+            HostEvent::FrameAck {
+                session_id: 1,
+                seq: 1,
+                credits: 1,
+            }
+        );
+
+        // New frame at resized 1440x900 dimensions also succeeds and receives FrameAck!
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let resized_frame = make_jpeg(1440, 900, 2);
+        let body2 = encode_pixel_frame(1, &resized_frame).unwrap();
+        app.write_all(&encode_board_frame(BoardFrameKind::FramePayload, &body2).unwrap())
+            .unwrap();
+        assert_eq!(
+            recv_app_event(&mut app),
+            HostEvent::FrameAck {
+                session_id: 1,
+                seq: 2,
+                credits: 1,
+            }
+        );
+
+        sup_task.abort();
+        host_task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn frame_ack_waits_for_shell_frame_presented_when_capable_with_fallback() {
+        use starship_protocol::widget_ipc::encode_shell_report;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let board_ep = BoardEndpoint::Unix(tmp.path().join(WIDGET_BOARD_SOCKET));
+        let host_sock = tmp.path().join("widget-host.sock");
+        let state_sock = tmp.path().join("cluster-widget-state.sock");
+        let state_listener = bind_cluster_widget_state_socket(&state_sock, false).unwrap();
+
+        let sup_task = tokio::spawn(run_cluster_widget_supervisor(
+            board_ep.clone(),
+            Some(state_listener),
+            false,
+        ));
+        let host_task = tokio::spawn(run_infotainment_widget_host(
+            host_sock.clone(),
+            Some(board_ep.clone()),
+            false,
+        ));
+
+        for _ in 0..50 {
+            if host_sock.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // Shell connects and signals FramePresented capability via seq == 0.
+        let mut state_sub = std::os::unix::net::UnixStream::connect(&state_sock).unwrap();
+        state_sub
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        assert_eq!(read_presentation(&mut state_sub), ClusterPresentation::Idle);
+        let ready_wire = encode_shell_report(&ShellReport::FramePresented { seq: 0 }).unwrap();
+        state_sub.write_all(&ready_wire).unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let mode = WidgetPayloadMode::FrameStream {
+            max_width: 32,
+            max_height: 16,
+            format: FrameFormat::Rgba8888,
+            max_fps: 15,
+        };
+        let mut app = std::os::unix::net::UnixStream::connect(&host_sock).unwrap();
+        app.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        send_app_control(
+            &mut app,
+            &HostRequest::OpenSession {
+                widget_id: "org.starship.maps.paced".into(),
+                mode,
+            },
+        );
+        assert!(matches!(
+            recv_app_event(&mut app),
+            HostEvent::Approved {
+                session_id: 1,
+                credit_window: DEFAULT_CREDIT_WINDOW,
+                ..
+            }
+        ));
+
+        // Send frame seq = 1. Presented arrives immediately, FrameAck must be held!
+        let frame1 = FramePayload {
+            width: 16,
+            height: 8,
+            format: FrameFormat::Rgba8888,
+            seq: 1,
+            data: vec![0x33; 16 * 8 * 4],
+        };
+        let body1 = encode_pixel_frame(1, &frame1).unwrap();
+        app.write_all(&encode_board_frame(BoardFrameKind::FramePayload, &body1).unwrap())
+            .unwrap();
+        assert_eq!(
+            recv_app_event(&mut app),
+            HostEvent::Presented { session_id: 1 }
+        );
+        assert!(matches!(
+            read_presentation(&mut state_sub),
+            ClusterPresentation::Frame { frame, .. } if frame.seq == 1
+        ));
+
+        // Confirm FrameAck is NOT emitted before FramePresented { seq: 1 } (well under 200ms fallback).
+        app.set_read_timeout(Some(Duration::from_millis(80)))
+            .unwrap();
+        let mut probe = [0u8; 4];
+        let err = app.read_exact(&mut probe).unwrap_err();
+        assert!(
+            matches!(
+                err.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ),
+            "expected FrameAck to be held until FramePresented, got: {err:?}"
+        );
+
+        // Now shell reports FramePresented { seq: 1 } -> FrameAck arrives immediately!
+        app.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let presented_wire = encode_shell_report(&ShellReport::FramePresented { seq: 1 }).unwrap();
+        state_sub.write_all(&presented_wire).unwrap();
+        assert_eq!(
+            recv_app_event(&mut app),
+            HostEvent::FrameAck {
+                session_id: 1,
+                seq: 1,
+                credits: 1,
+            }
+        );
+
+        // Send frame seq = 2 without FramePresented -> fallback timer emits FrameAck so credits never stall.
+        let frame2 = FramePayload {
+            width: 16,
+            height: 8,
+            format: FrameFormat::Rgba8888,
+            seq: 2,
+            data: vec![0x44; 16 * 8 * 4],
+        };
+        let body2 = encode_pixel_frame(1, &frame2).unwrap();
+        app.write_all(&encode_board_frame(BoardFrameKind::FramePayload, &body2).unwrap())
+            .unwrap();
+        assert!(matches!(
+            read_presentation(&mut state_sub),
+            ClusterPresentation::Frame { frame, .. } if frame.seq == 2
+        ));
+        assert_eq!(
+            recv_app_event(&mut app),
+            HostEvent::FrameAck {
+                session_id: 1,
+                seq: 2,
+                credits: 1,
+            }
+        );
+
+        sup_task.abort();
+        host_task.abort();
     }
 }

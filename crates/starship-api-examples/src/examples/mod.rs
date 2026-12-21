@@ -536,6 +536,8 @@ mod tests {
                     &HostEvent::Approved {
                         session_id: 7,
                         mode: WidgetPayloadMode::StructuredCard,
+                        geometry: Some(starship_protocol::widget_ipc::SlotGeometry::default_cluster_slot()),
+                        credit_window: starship_protocol::widget_ipc::DEFAULT_CREDIT_WINDOW,
                     },
                 );
 
@@ -573,7 +575,7 @@ mod tests {
                 assert!(got_np && got_status);
             }
 
-            // Session 2: FrameStream (initial procedural RGBA8888 frame + Close)
+            // Session 2: FrameStream (negotiates HiDPI 960x640 @ 2.0x JPEG frame + FrameAck + Close)
             {
                 let (mut stream, _) = listener.accept().unwrap();
                 let (kind, body) = read_frame(&mut stream);
@@ -582,15 +584,37 @@ mod tests {
                     panic!("expected OpenSession");
                 };
                 assert!(matches!(mode, WidgetPayloadMode::FrameStream { .. }));
-                send_ev(&mut stream, &HostEvent::Approved { session_id: 8, mode });
+                let geom = starship_protocol::widget_ipc::SlotGeometry::from_logical_and_scale(
+                    480, 320, 200,
+                );
+                let negotiated = geom.negotiate_mode(mode);
+                send_ev(
+                    &mut stream,
+                    &HostEvent::Approved {
+                        session_id: 8,
+                        mode: negotiated,
+                        geometry: Some(geom),
+                        credit_window: 2,
+                    },
+                );
 
                 let (k1, b1) = read_frame(&mut stream);
                 assert_eq!(k1, BoardFrameKind::FramePayload);
                 let (sid, frame) = decode_pixel_frame(&b1).unwrap();
                 assert_eq!(sid, 8);
-                assert_eq!(frame.width, 320);
-                assert_eq!(frame.height, 240);
+                assert_eq!(frame.width, 960);
+                assert_eq!(frame.height, 640);
+                assert_eq!(frame.format, starship_protocol::widget_ipc::FrameFormat::Jpeg);
+                assert_eq!(frame.seq, 1);
                 send_ev(&mut stream, &HostEvent::Presented { session_id: 8 });
+                send_ev(
+                    &mut stream,
+                    &HostEvent::FrameAck {
+                        session_id: 8,
+                        seq: 1,
+                        credits: 1,
+                    },
+                );
 
                 loop {
                     let (k, b) = read_frame(&mut stream);
