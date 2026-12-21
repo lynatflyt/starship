@@ -1,0 +1,138 @@
+# Starship Automotive Cluster — Production Strip Allowlist & Denylist
+#
+# Parsed by scripts/build-cluster-ro.sh and verified by scripts/test-cluster-hardening.sh.
+# Format: <directive>:<value>
+#   allow-package:<pkg>     Explicitly allowed runtime package in Cluster OS
+#   allow-service:<svc>     Explicitly allowed OpenRC/init service in Cluster OS
+#   deny-package:<pkg>      Forbidden package (must never be installed in production)
+#   deny-service:<svc>      Forbidden init service (removed from init.d and all runlevels)
+#   deny-path:<relpath>     Forbidden file/dir glob relative to rootfs root (stripped)
+#   deny-feature:<feat>     Forbidden Cargo feature (must never be compiled into prod binaries)
+#   deny-inittab:<pattern>  Forbidden interactive login pattern stripped from /etc/inittab
+
+# --- Allowed Cluster Production Packages ---
+allow-package:musl
+allow-package:busybox
+allow-package:openrc
+allow-package:eudev
+allow-package:udev-init-scripts
+allow-package:udev-init-scripts-openrc
+allow-package:seatd
+allow-package:seatd-openrc
+allow-package:weston
+allow-package:weston-backend-drm
+allow-package:mesa-dri-gallium
+allow-package:mesa-egl
+allow-package:wayland-libs-egl
+allow-package:wayland-libs-client
+allow-package:libxkbcommon
+allow-package:libseccomp
+allow-package:libstdc++
+allow-package:qt6-qtbase
+allow-package:qt6-qtbase-wayland
+allow-package:qt6-qtdeclarative
+allow-package:qt6-qtwayland
+allow-package:font-dejavu
+allow-package:fontconfig
+
+# --- Allowed Cluster Production Services ---
+allow-service:udev
+allow-service:udev-trigger
+allow-service:modules
+allow-service:localmount
+allow-service:loopback
+allow-service:seatd
+allow-service:starship-board-net
+allow-service:starship-vehicled
+allow-service:starshipd
+allow-service:starship-watchdog
+
+# --- Forbidden Packages (SSH, Dev, Cloud, Debug, Package Managers) ---
+deny-package:openssh
+deny-package:openssh-server
+deny-package:openssh-server-common-openrc
+deny-package:openssh-client
+deny-package:openssh-sftp-server
+deny-package:dropbear
+deny-package:rsync
+deny-package:curl
+deny-package:wget
+deny-package:gdb
+deny-package:strace
+deny-package:tcpdump
+deny-package:cloud-init
+deny-package:sudo
+deny-package:doas
+deny-package:apk-tools
+
+# --- Forbidden Services ---
+deny-service:sshd
+deny-service:dropbear
+deny-service:starship-dev-overlay
+deny-service:starship-phoned
+deny-service:starship-wan-net
+deny-service:cloud-init
+deny-service:cloud-init-local
+deny-service:cloud-config
+deny-service:cloud-final
+deny-service:cloud-getty
+deny-service:cloud-init-hotplugd
+deny-service:acpid
+deny-service:swap
+deny-service:chronyd
+deny-service:local
+deny-service:getty
+deny-service:agetty
+
+# --- Forbidden Paths (Relative to Rootfs Root) ---
+deny-path:usr/sbin/sshd
+deny-path:usr/sbin/dropbear
+deny-path:usr/bin/ssh
+deny-path:usr/bin/scp
+deny-path:usr/bin/sftp
+deny-path:usr/bin/rsync
+deny-path:usr/bin/gdb
+deny-path:usr/bin/strace
+deny-path:usr/bin/tcpdump
+deny-path:usr/libexec/sftp-server
+deny-path:etc/ssh
+deny-path:root/.ssh
+deny-path:etc/init.d/sshd
+deny-path:etc/init.d/dropbear
+deny-path:etc/init.d/starship-dev-overlay
+deny-path:etc/init.d/starship-phoned
+deny-path:etc/init.d/starship-wan-net
+deny-path:etc/conf.d/starship-dev-overlay
+deny-path:etc/conf.d/starship-phoned
+deny-path:etc/conf.d/starship-wan-net
+deny-path:etc/runlevels/*/sshd
+deny-path:etc/runlevels/*/dropbear
+deny-path:etc/runlevels/*/starship-dev-overlay
+deny-path:etc/runlevels/*/starship-phoned
+deny-path:etc/runlevels/*/starship-wan-net
+deny-path:etc/runlevels/*/cloud-*
+deny-path:etc/runlevels/*/acpid
+deny-path:etc/runlevels/*/swap
+deny-path:etc/runlevels/*/chronyd
+deny-path:etc/runlevels/*/local
+deny-path:etc/cloud
+deny-path:etc/starship/dev-reload
+deny-path:etc/starship/*.dev
+deny-path:var/lib/starship/dev-reload
+deny-path:usr/local/bin/starship-api-examples
+deny-path:usr/local/bin/starship-example-widget
+deny-path:usr/local/bin/starship-phoned
+deny-path:usr/local/bin/starship-wan-watch
+deny-path:usr/bin/starship-api-examples
+deny-path:usr/bin/starship-example-widget
+deny-path:usr/bin/starship-phoned
+deny-path:usr/bin/starship-wan-watch
+
+# --- Forbidden Cargo Features ---
+deny-feature:dev-reload
+
+# --- Forbidden Interactive Login Terminals (/etc/inittab) ---
+deny-inittab:getty
+deny-inittab:agetty
+deny-inittab:mingetty
+deny-inittab:askfirst:/bin/sh

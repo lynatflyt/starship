@@ -1,0 +1,167 @@
+#!/sbin/openrc-run
+# Starship Automotive Cluster Hardware Watchdog & Health Supervisor
+#
+# Opens the SoC hardware watchdog (/dev/watchdog) and pets it ONLY while both
+# starship-vehicled (plus its IPC socket) and starshipd are healthy. If either
+# critical cluster service hangs or fails repeatedly, this service stops petting
+# the watchdog (without writing Magic Close 'V') so the hardware timer forces a
+# deterministic SoC reset.
+
+name="starship-watchdog"
+description="Starship Hardware Watchdog and Cluster Health Monitor"
+
+STARSHIP_WATCHDOG_DEV="${STARSHIP_WATCHDOG_DEV:-/dev/watchdog}"
+STARSHIP_WATCHDOG_TIMEOUT="${STARSHIP_WATCHDOG_TIMEOUT:-15}"
+STARSHIP_WATCHDOG_INTERVAL="${STARSHIP_WATCHDOG_INTERVAL:-5}"
+STARSHIP_WATCHDOG_HEALTH_FAIL_MAX="${STARSHIP_WATCHDOG_HEALTH_FAIL_MAX:-3}"
+STARSHIP_WATCHDOG_MAGIC_CLOSE="${STARSHIP_WATCHDOG_MAGIC_CLOSE:-yes}"
+STARSHIP_VEHICLE_LOCAL_SOCKET="${STARSHIP_VEHICLE_LOCAL_SOCKET:-/run/starship-vehicle/vehicle.sock}"
+STARSHIP_RUNTIME_DIR="${STARSHIP_RUNTIME_DIR:-/run/starship}"
+STARSHIP_WATCHDOG_PIDFILE="/run/starship-watchdog.pid"
+
+depend() {
+    need localmount
+    after modules udev udev-trigger starship-vehicled starshipd
+}
+
+_watchdog_log() {
+    local level="$1"
+    shift
+    if command -v logger >/dev/null 2>&1; then
+        logger -t starship-watchdog -p "daemon.${level}" -- "$*" 2>/dev/null || true
+    fi
+}
+
+_service_process_alive() {
+    local proc_name="$1"
+    local svc_name="$2"
+    if command -v pgrep >/dev/null 2>&1; then
+        pgrep -x "${proc_name}" >/dev/null 2>&1 && return 0
+    fi
+    if command -v pidof >/dev/null 2>&1; then
+        pidof "${proc_name}" >/dev/null 2>&1 && return 0
+    fi
+    if command -v rc-service >/dev/null 2>&1; then
+        rc-service "${svc_name}" status >/dev/null 2>&1 && return 0
+    fi
+    return 1
+}
+
+check_cluster_health() {
+    if ! _service_process_alive "starship-vehicled" "starship-vehicled"; then
+        _watchdog_log err "health check failed: starship-vehicled is not running"
+        return 1
+    fi
+    if [ ! -S "${STARSHIP_VEHICLE_LOCAL_SOCKET}" ]; then
+        _watchdog_log err "health check failed: missing vehicle socket ${STARSHIP_VEHICLE_LOCAL_SOCKET}"
+        return 1
+    fi
+    if ! _service_process_alive "starshipd" "starshipd"; then
+        _watchdog_log err "health check failed: starshipd is not running"
+        return 1
+    fi
+    if [ ! -d "${STARSHIP_RUNTIME_DIR}" ]; then
+        _watchdog_log err "health check failed: missing runtime dir ${STARSHIP_RUNTIME_DIR}"
+        return 1
+    fi
+    return 0
+}
+
+_watchdog_loop() {
+    local fail_count=0
+    local stop_requested=0
+
+    trap 'stop_requested=1' TERM INT
+
+    # Configure timeout before opening the keepalive descriptor if wdctl is available.
+    if command -v wdctl >/dev/null 2>&1; then
+        wdctl -s "${STARSHIP_WATCHDOG_TIMEOUT}" "${STARSHIP_WATCHDOG_DEV}" >/dev/null 2>&1 || true
+    fi
+
+    # Open hardware watchdog device once and keep FD 3 held for the process lifetime.
+    if ! exec 3>"${STARSHIP_WATCHDOG_DEV}"; then
+        _watchdog_log crit "failed to open watchdog device ${STARSHIP_WATCHDOG_DEV}"
+        exit 1
+    fi
+
+    _watchdog_log notice "armed ${STARSHIP_WATCHDOG_DEV} (timeout=${STARSHIP_WATCHDOG_TIMEOUT}s interval=${STARSHIP_WATCHDOG_INTERVAL}s)"
+
+    while [ "${stop_requested}" -eq 0 ]; do
+        if check_cluster_health; then
+            fail_count=0
+            if ! printf '.' >&3 2>/dev/null; then
+                _watchdog_log crit "failed to pet ${STARSHIP_WATCHDOG_DEV}"
+                exit 1
+            fi
+        else
+            fail_count=$((fail_count + 1))
+            _watchdog_log warning "cluster health check failed (${fail_count}/${STARSHIP_WATCHDOG_HEALTH_FAIL_MAX})"
+            if [ "${fail_count}" -ge "${STARSHIP_WATCHDOG_HEALTH_FAIL_MAX}" ]; then
+                _watchdog_log crit "cluster health check exceeded limit; withholding watchdog keepalive for hardware reset"
+                # Intentionally exit WITHOUT writing Magic Close ('V') so hardware resets.
+                exit 2
+            fi
+        fi
+        sleep "${STARSHIP_WATCHDOG_INTERVAL}" &
+        wait "$!" 2>/dev/null || true
+    done
+
+    if [ "${STARSHIP_WATCHDOG_MAGIC_CLOSE}" = "yes" ]; then
+        _watchdog_log notice "clean shutdown requested; sending Magic Close to ${STARSHIP_WATCHDOG_DEV}"
+        printf 'V' >&3 2>/dev/null || true
+    fi
+    exec 3>&-
+}
+
+start_pre() {
+    if [ ! -c "${STARSHIP_WATCHDOG_DEV}" ]; then
+        ewarn "Hardware watchdog device ${STARSHIP_WATCHDOG_DEV} not present"
+        return 1
+    fi
+}
+
+start() {
+    ebegin "Starting ${name} on ${STARSHIP_WATCHDOG_DEV}"
+    if [ -f "${STARSHIP_WATCHDOG_PIDFILE}" ]; then
+        old_pid="$(cat "${STARSHIP_WATCHDOG_PIDFILE}" 2>/dev/null || true)"
+        if [ -n "${old_pid}" ] && kill -0 "${old_pid}" 2>/dev/null; then
+            eend 0
+            return 0
+        fi
+        rm -f "${STARSHIP_WATCHDOG_PIDFILE}"
+    fi
+
+    _watchdog_loop </dev/null >/dev/null 2>&1 &
+    wd_pid=$!
+    printf '%s\n' "${wd_pid}" > "${STARSHIP_WATCHDOG_PIDFILE}"
+    eend 0
+}
+
+stop() {
+    ebegin "Stopping ${name}"
+    if [ -f "${STARSHIP_WATCHDOG_PIDFILE}" ]; then
+        wd_pid="$(cat "${STARSHIP_WATCHDOG_PIDFILE}" 2>/dev/null || true)"
+        if [ -n "${wd_pid}" ] && kill -0 "${wd_pid}" 2>/dev/null; then
+            kill -TERM "${wd_pid}" 2>/dev/null || true
+            tries=0
+            while kill -0 "${wd_pid}" 2>/dev/null && [ "${tries}" -lt 20 ]; do
+                sleep 0.1
+                tries=$((tries + 1))
+            done
+        fi
+        rm -f "${STARSHIP_WATCHDOG_PIDFILE}"
+    fi
+    eend 0
+}
+
+status() {
+    if [ -f "${STARSHIP_WATCHDOG_PIDFILE}" ]; then
+        wd_pid="$(cat "${STARSHIP_WATCHDOG_PIDFILE}" 2>/dev/null || true)"
+        if [ -n "${wd_pid}" ] && kill -0 "${wd_pid}" 2>/dev/null; then
+            einfo "status: started (pid ${wd_pid})"
+            return 0
+        fi
+    fi
+    einfo "status: stopped"
+    return 3
+}
