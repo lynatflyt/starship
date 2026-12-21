@@ -2,6 +2,7 @@
 
 #include <QObject>
 #include <QString>
+#include <QVariantMap>
 
 struct ClusterSnapshotData {
     QString feedStatus = QStringLiteral("Waiting for vehicled");
@@ -32,7 +33,13 @@ class ClusterModel final : public QObject {
     Q_PROPERTY(bool doorOpen READ doorOpen NOTIFY changed)
     Q_PROPERTY(QString rpm READ rpm NOTIFY changed)
     Q_PROPERTY(QString driverLock READ driverLock NOTIFY changed)
-    Q_PROPERTY(bool widgetActive READ widgetActive NOTIFY widgetActiveChanged)
+    Q_PROPERTY(bool widgetActive READ widgetActive NOTIFY widgetChanged)
+    Q_PROPERTY(QString widgetMode READ widgetMode NOTIFY widgetChanged)
+    Q_PROPERTY(QString widgetId READ widgetId NOTIFY widgetChanged)
+    Q_PROPERTY(QVariantMap widgetCard READ widgetCard NOTIFY widgetChanged)
+    Q_PROPERTY(quint64 widgetFrameSeq READ widgetFrameSeq NOTIFY widgetChanged)
+    Q_PROPERTY(int widgetFrameWidth READ widgetFrameWidth NOTIFY widgetChanged)
+    Q_PROPERTY(int widgetFrameHeight READ widgetFrameHeight NOTIFY widgetChanged)
 
 public:
     explicit ClusterModel(QObject *parent = nullptr);
@@ -50,15 +57,29 @@ public:
     QString rpm() const { return m_data.rpm; }
     QString driverLock() const { return m_data.driverLock; }
     bool widgetActive() const { return m_widgetActive; }
+    QString widgetMode() const { return m_widgetMode; }
+    QString widgetId() const { return m_widgetId; }
+    QVariantMap widgetCard() const { return m_widgetCard; }
+    quint64 widgetFrameSeq() const { return m_widgetFrameSeq; }
+    int widgetFrameWidth() const { return m_widgetFrameWidth; }
+    int widgetFrameHeight() const { return m_widgetFrameHeight; }
 
     void apply(ClusterSnapshotData next);
-    void setWidgetActive(bool active);
+    void setWidgetIdle();
+    void setWidgetCard(QString widgetId, QString cardKind, QVariantMap cardData);
+    void setWidgetFrame(QString widgetId, quint64 seq, int width, int height);
 
 signals:
     void changed();
-    void widgetActiveChanged();
+    void widgetChanged();
 
 private:
     ClusterSnapshotData m_data;
     bool m_widgetActive = false;
+    QString m_widgetMode = QStringLiteral("idle");
+    QString m_widgetId;
+    QVariantMap m_widgetCard;
+    quint64 m_widgetFrameSeq = 0;
+    int m_widgetFrameWidth = 0;
+    int m_widgetFrameHeight = 0;
 };

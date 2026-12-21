@@ -2,6 +2,10 @@ use starship_protocol::{
     protostar::{Reading, WriteMode},
     vehicle_ipc::{checked_length, decode, encode, Request, Response, State, LOCAL_SOCKET},
     vehicle_signals::{ChassisSignal, EngineSignal, SecuritySignal, VehicleSignal, VehicleValue},
+    widget_ipc::{
+        checked_presentation_length, decode_presentation_body, CardPayload, ClusterPresentation,
+        FramePayload,
+    },
 };
 use std::{
     env,
@@ -43,7 +47,22 @@ extern "C" {
         rpm: *const c_char,
         driver_lock: *const c_char,
     ) -> bool;
-    fn cluster_model_set_widget_active(handle: *mut ClusterModelHandle, active: bool) -> bool;
+    fn cluster_model_set_widget_idle(handle: *mut ClusterModelHandle) -> bool;
+    fn cluster_model_set_widget_card(
+        handle: *mut ClusterModelHandle,
+        widget_id: *const c_char,
+        card_kind: *const c_char,
+        card_json: *const c_char,
+    ) -> bool;
+    fn cluster_model_set_widget_frame(
+        handle: *mut ClusterModelHandle,
+        widget_id: *const c_char,
+        width: u32,
+        height: u32,
+        format: u8,
+        data: *const u8,
+        data_len: usize,
+    ) -> bool;
     fn cluster_run_qt(
         argc: c_int,
         argv: *mut *mut c_char,
@@ -99,8 +118,40 @@ impl ModelBridge {
         }
     }
 
-    fn set_widget_active(&self, active: bool) -> bool {
-        unsafe { cluster_model_set_widget_active(self.ptr, active) }
+    fn set_widget_idle(&self) -> bool {
+        unsafe { cluster_model_set_widget_idle(self.ptr) }
+    }
+
+    fn set_widget_card(&self, widget_id: &str, card: &CardPayload) -> bool {
+        let Ok(json) = card.to_json_string() else {
+            return true;
+        };
+        let c_id = to_cstring(widget_id);
+        let c_kind = to_cstring(card.kind_name());
+        let c_json = to_cstring(&json);
+        unsafe {
+            cluster_model_set_widget_card(
+                self.ptr,
+                c_id.as_ptr(),
+                c_kind.as_ptr(),
+                c_json.as_ptr(),
+            )
+        }
+    }
+
+    fn set_widget_frame(&self, widget_id: &str, frame: &FramePayload) -> bool {
+        let c_id = to_cstring(widget_id);
+        unsafe {
+            cluster_model_set_widget_frame(
+                self.ptr,
+                c_id.as_ptr(),
+                frame.width,
+                frame.height,
+                frame.format.to_u8(),
+                frame.data.as_ptr(),
+                frame.data.len(),
+            )
+        }
     }
 
     fn run_qt(&self) -> i32 {
@@ -319,29 +370,46 @@ fn follow_vehicle(path: &Path, bridge: Arc<ModelBridge>, trace: bool) {
     }
 }
 
-fn follow_widget_visibility(path: &Path, bridge: Arc<ModelBridge>) {
-    let mut current = false;
+fn read_presentation_update(stream: &mut UnixStream) -> io::Result<ClusterPresentation> {
+    let mut hdr = [0u8; 4];
+    stream.read_exact(&mut hdr)?;
+    let len = checked_presentation_length(u32::from_be_bytes(hdr))?;
+    let mut body = vec![0u8; len];
+    stream.read_exact(&mut body)?;
+    decode_presentation_body(&body)
+}
+
+fn follow_widget_presentation(path: &Path, bridge: Arc<ModelBridge>) {
+    let mut active = false;
     loop {
         if let Ok(mut stream) = UnixStream::connect(path) {
-            let mut byte = [0u8; 1];
             loop {
-                match stream.read_exact(&mut byte) {
-                    Ok(()) => {
-                        let active = byte[0] == b'1';
-                        if active != current {
-                            current = active;
-                            if !bridge.set_widget_active(active) {
-                                return;
-                            }
+                match read_presentation_update(&mut stream) {
+                    Ok(ClusterPresentation::Idle) => {
+                        active = false;
+                        if !bridge.set_widget_idle() {
+                            return;
+                        }
+                    }
+                    Ok(ClusterPresentation::Card { widget_id, card }) => {
+                        active = true;
+                        if !bridge.set_widget_card(&widget_id, &card) {
+                            return;
+                        }
+                    }
+                    Ok(ClusterPresentation::Frame { widget_id, frame }) => {
+                        active = true;
+                        if !bridge.set_widget_frame(&widget_id, &frame) {
+                            return;
                         }
                     }
                     Err(_) => break,
                 }
             }
         }
-        if current {
-            current = false;
-            if !bridge.set_widget_active(false) {
+        if active {
+            active = false;
+            if !bridge.set_widget_idle() {
                 return;
             }
         }
@@ -367,11 +435,137 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if let Some(widget_state_socket) = env::var_os(WIDGET_STATE_SOCKET_ENV).map(PathBuf::from) {
         let thread_bridge = Arc::clone(&bridge);
-        thread::spawn(move || follow_widget_visibility(&widget_state_socket, thread_bridge));
+        thread::spawn(move || follow_widget_presentation(&widget_state_socket, thread_bridge));
     }
     let code = bridge.run_qt();
     if code != 0 {
         process::exit(code);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use starship_protocol::widget_ipc::FrameFormat;
+
+    extern "C" {
+        fn cluster_validate_encoded_frame_header(
+            width: u32,
+            height: u32,
+            format: u8,
+            data: *const u8,
+            data_len: usize,
+        ) -> bool;
+    }
+
+    fn make_png_ihdr(width: u32, height: u32) -> Vec<u8> {
+        let mut out = Vec::with_capacity(33);
+        out.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
+        out.extend_from_slice(&13u32.to_be_bytes());
+        out.extend_from_slice(b"IHDR");
+        out.extend_from_slice(&width.to_be_bytes());
+        out.extend_from_slice(&height.to_be_bytes());
+        out.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        out
+    }
+
+    fn make_jpeg_sof(marker: u8, width: u16, height: u16) -> Vec<u8> {
+        let mut out = vec![0xff, 0xd8, 0xff, 0xe0, 0x00, 0x04, 0x00, 0x00];
+        // DHT segment must be skipped, not confused with SOF.
+        out.extend_from_slice(&[0xff, 0xc4, 0x00, 0x04, 0x00, 0x00]);
+        out.extend_from_slice(&[0xff, 0xff, marker, 0x00, 0x0b, 0x08]);
+        out.extend_from_slice(&height.to_be_bytes());
+        out.extend_from_slice(&width.to_be_bytes());
+        out.extend_from_slice(&[0x01, 0x01, 0x11, 0x00, 0xff, 0xd9]);
+        out
+    }
+
+    #[test]
+    fn cpp_pre_decode_guard_validates_png_and_jpeg_dimensions() {
+        let ok_png = make_png_ihdr(128, 64);
+        assert!(unsafe {
+            cluster_validate_encoded_frame_header(
+                128,
+                64,
+                FrameFormat::Png.to_u8(),
+                ok_png.as_ptr(),
+                ok_png.len(),
+            )
+        });
+
+        // Decompression bomb: declares 1x1, actual PNG IHDR is 8192x8192.
+        let bomb_png = make_png_ihdr(8192, 8192);
+        assert!(!unsafe {
+            cluster_validate_encoded_frame_header(
+                1,
+                1,
+                FrameFormat::Png.to_u8(),
+                bomb_png.as_ptr(),
+                bomb_png.len(),
+            )
+        });
+
+        // Mismatch within global cap: declares 32x32, actual PNG IHDR is 512x512.
+        let mismatch_png = make_png_ihdr(512, 512);
+        assert!(!unsafe {
+            cluster_validate_encoded_frame_header(
+                32,
+                32,
+                FrameFormat::Png.to_u8(),
+                mismatch_png.as_ptr(),
+                mismatch_png.len(),
+            )
+        });
+
+        let ok_jpeg = make_jpeg_sof(0xc0, 320, 240);
+        assert!(unsafe {
+            cluster_validate_encoded_frame_header(
+                320,
+                240,
+                FrameFormat::Jpeg.to_u8(),
+                ok_jpeg.as_ptr(),
+                ok_jpeg.len(),
+            )
+        });
+
+        // Decompression bomb: declares 1x1, actual JPEG SOF is 4096x4096.
+        let bomb_jpeg = make_jpeg_sof(0xc2, 4096, 4096);
+        assert!(!unsafe {
+            cluster_validate_encoded_frame_header(
+                1,
+                1,
+                FrameFormat::Jpeg.to_u8(),
+                bomb_jpeg.as_ptr(),
+                bomb_jpeg.len(),
+            )
+        });
+
+        // Mismatch within global cap: declares 64x64, actual JPEG SOF is 256x256.
+        let mismatch_jpeg = make_jpeg_sof(0xc0, 256, 256);
+        assert!(!unsafe {
+            cluster_validate_encoded_frame_header(
+                64,
+                64,
+                FrameFormat::Jpeg.to_u8(),
+                mismatch_jpeg.as_ptr(),
+                mismatch_jpeg.len(),
+            )
+        });
+    }
+
+    #[test]
+    fn widget_pane_qml_uses_plain_text_on_all_text_elements() {
+        let qml = std::str::from_utf8(CLUSTER_QML_BYTES).unwrap();
+        let (_, widget_pane) = qml
+            .split_once("id: widgetPane")
+            .expect("cluster.qml must contain widgetPane");
+        let text_blocks = widget_pane.matches("Text {").count();
+        let plain_text_decls = widget_pane.matches("textFormat: Text.PlainText").count();
+        assert!(text_blocks > 0);
+        assert_eq!(
+            text_blocks, plain_text_decls,
+            "every Text element inside widgetPane must explicitly set textFormat: Text.PlainText"
+        );
+    }
 }

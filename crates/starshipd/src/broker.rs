@@ -514,9 +514,15 @@ impl AppBroker {
 
         let lease_id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let board_ep = self.config.widget_board_endpoint.clone();
+        let scoped_app_id = app_id.to_owned();
         tokio::spawn(async move {
-            if let Err(err) =
-                widget::handle_infotainment_app(tokio_stream, board_ep, lease_id).await
+            if let Err(err) = widget::handle_infotainment_app(
+                tokio_stream,
+                board_ep,
+                lease_id,
+                Some(scoped_app_id),
+            )
+            .await
             {
                 eprintln!("Broker ClusterWidget session #{lease_id} ended: {err:#}");
             }

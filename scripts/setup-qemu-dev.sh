@@ -109,7 +109,6 @@ if [ "${PROFILE}" = "cluster" ]; then
     cp "deploy/udev/99-starship-protostar.rules" "${STAGE}/etc/udev/rules.d/99-starship-protostar.rules"
 else
     cp "${MUSL_BIN_DIR}/starship-api-examples" "${STAGE}/usr/local/bin/starship-api-examples"
-    cp "${MUSL_BIN_DIR}/starship-example-widget" "${STAGE}/usr/local/bin/starship-example-widget"
     cp "${MUSL_BIN_DIR}/starship-phoned" "${STAGE}/usr/local/bin/starship-phoned"
     cp "deploy/openrc/starship-phoned" "${STAGE}/etc/init.d/starship-phoned"
     cp "deploy/openrc/starship-wan-net" "${STAGE}/etc/init.d/starship-wan-net"

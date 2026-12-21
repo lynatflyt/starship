@@ -18,7 +18,6 @@ libcontainer = { version = "0.8", default-features = false, features = ["v2", "l
 oci-spec = { version = "0.10", default-features = false, features = ["runtime"] }
 serde.workspace = true
 serde_json.workspace = true
-sha2 = "0.10"
 starship-common.workspace = true
 starship-protocol.workspace = true
 tempfile = "3"

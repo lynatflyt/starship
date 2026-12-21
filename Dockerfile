@@ -32,6 +32,6 @@ ENV STARSHIP_VEHICLE_POLICY=/etc/starship/vehicle-policy.json
 CMD ["cluster", "--headless"]
 
 FROM runtime AS infotainment
-COPY --from=build /src/target/release/starship-api-examples /src/target/release/starship-example-widget /usr/local/bin/
+COPY --from=build /src/target/release/starship-api-examples /usr/local/bin/
 COPY crates/starship-api-examples/manifest.json /etc/starship/apps/org.starship.examples/manifest.json
 CMD ["infotainment", "--headless"]

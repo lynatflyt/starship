@@ -607,12 +607,10 @@ fn stage_bundle_dir(
     fs::create_dir_all(&bin_out).context("create staged bundle bin dir")?;
     fs::write(bundle_dir.join("manifest.json"), manifest_bytes)
         .context("write staged bundle manifest.json")?;
-    for name in [main_binary, "starship-example-widget"] {
-        let src = bin_dir.join(name);
-        let dst = bin_out.join(name);
-        if src.is_file() && !dst.exists() {
-            let _ = fs::copy(&src, &dst);
-        }
+    let src = bin_dir.join(main_binary);
+    let dst = bin_out.join(main_binary);
+    if src.is_file() && !dst.exists() {
+        let _ = fs::copy(&src, &dst);
     }
     Ok(bundle_dir)
 }
@@ -933,17 +931,13 @@ async fn run(
 
     let widget_task = match profile {
         "cluster" => {
-            let dr = display_runtime.clone();
             let bs = widget_board_socket.expect("cluster widget board endpoint");
             let isolate = options.isolate;
-            let headless = options.display_mode == DisplayMode::Headless;
             tokio::spawn(async move {
                 if let Err(err) = widget::run_cluster_widget_supervisor(
-                    dr,
                     bs,
                     cluster_widget_state_listener,
                     isolate,
-                    headless,
                 )
                 .await
                 {
